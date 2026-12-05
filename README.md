@@ -1,6 +1,6 @@
 # loom
 
-A local MCP proxy. One daemon, one Streamable HTTP endpoint, many backends. When a backend changes a tool's input schema, every connected client is told.
+MCP for the command line. Add a server once. Each tool it lists becomes a command, and a change to that tool's schema is already in effect the next time the command runs.
 
 ```
 agent  ──HTTP──▶  loom :3427/mcp  ──stdio/http──▶  github
@@ -39,6 +39,15 @@ loom mcp          # the JSON entry an agent pastes into its config
 }
 ```
 
+A tool is also a command. `loom call` asks the running daemon for the schema it has now, checks the flags against that schema, and only then calls. A flag the schema no longer has is refused by name. A flag the schema just gained is accepted, with no new binary and no reinstall. `loom call github create-issue --help` prints that schema.
+
+```sh
+loom call github create-issue --title "the build fails"
+loom install          # one shim per tool, in ~/.config/loom/bin
+```
+
+`loom install` writes shims that exec `loom call`. A shim carries no schema, so a stale one still works. Run it again after adding a server. A schema change does not need it.
+
 `loom serve --stdio` speaks the same protocol on stdin and stdout, for an agent that only spawns a command. `loom serve --lan` listens on `0.0.0.0`.
 
 Servers live in `~/.config/loom/loom.json` (`$LOOM_HOME` or `$XDG_CONFIG_HOME/loom` override it). `loom server add` writes that file. A running daemon notices the write and reloads; a server whose command, args, env or URL changed is stopped and started again on the next call. `loom reload` rewrites the file in place, which is the same signal.
@@ -54,6 +63,8 @@ Servers live in `~/.config/loom/loom.json` (`$LOOM_HOME` or `$XDG_CONFIG_HOME/lo
 | `loom mcp [--format url]` | Print the entry, or just the URL |
 | `loom status` | Where it listens and which servers are on |
 | `loom reload` | Ask a running daemon to re-read `loom.json` |
+| `loom call <server> <tool> [--flag value]…` | Run a tool by the schema the daemon has now |
+| `loom install [--bin dir]` | Write one shim per tool. A schema change needs no reinstall |
 
 A stdio server is started on the first list or call and stopped after `idleSecs` (600) with nothing in flight. The tools it listed are kept, so a later list does not start it again; the next call does. A server that died is started again on that call.
 
@@ -77,7 +88,7 @@ A backend changes its tools in either of two ways, and both are forwarded:
 
 ## The Mac app
 
-`macos/` is a [Native Shell](https://nsh.dev) window. It talks to the daemon's control API and never starts the process.
+`macos/` is a [Native Shell](https://nsh.dev) window. Opening the app starts the daemon it shipped, unless one is already answering on port 3427, and then talks to that daemon's control API. The window does not speak MCP. A tool row shows the command it became: `loom call github create-issue`.
 
 ```sh
 loom serve

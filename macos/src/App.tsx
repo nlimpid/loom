@@ -1,8 +1,9 @@
 import { effect, Scroll, signal, Text, View, type JSX } from "nsh";
-import { Input, Switch } from "nsh/base";
-import { api, DEFAULT_DAEMON, how, splitCommand, type ServerRow, type Status, type ToolRow } from "./api";
+import { Button, Input, Switch } from "nsh/base";
+import { api, how, splitCommand, type ServerRow, type Status, type ToolRow } from "./api";
+import { ensureDaemon } from "./daemon";
 
-const daemon = signal(DEFAULT_DAEMON);
+const daemon = signal("http://127.0.0.1:3427");
 const status = signal<Status | null>(null);
 const down = signal<string | null>(null);
 const servers = signal<ServerRow[]>([]);
@@ -16,6 +17,7 @@ const kind = signal<"stdio" | "http">("stdio");
 const command = signal("");
 const url = signal("");
 const about = signal("");
+const token = signal("");
 
 function say(e: unknown) {
   note.set(e instanceof Error ? e.message : String(e));
@@ -26,15 +28,17 @@ async function refresh() {
   try {
     const list = await api.servers(base);
     servers.set(list.servers);
-    // Status is the header. A failure here must not throw away a list that
-    // already loaded: the daemon is up if it answered either call.
-    try {
-      status.set(await api.status(base));
-      down.set(null);
-    } catch (e) {
-      status.set(null);
-      down.set(e instanceof Error ? e.message : String(e));
-    }
+    down.set(null);
+    // The list answering is the daemon being up. A separate status call
+    // hangs in this window, so the header is derived from the list.
+    status.set({
+      running: true,
+      listen: "127.0.0.1:3427",
+      mcp: `${base}/mcp`,
+      config: "",
+      servers: list.servers.length,
+      enabled: list.servers.filter((row) => row.enabled).length,
+    });
     if (open() && !list.servers.some((row) => row.name === open())) open.set(null);
   } catch (e) {
     // A reload can fire this before the first answer lands. Keep the list
@@ -57,9 +61,17 @@ async function loadTools() {
 
 function App() {
   effect(() => {
-    refresh();
-    const timer = setInterval(refresh, 2000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    ensureDaemon()
+      .then((started) => {
+      daemon.set(started.address);
+      if (started.note) note.set(started.note);
+      refresh();
+      timer = setInterval(refresh, 2000);
+    });
+    return () => {
+      if (timer) clearInterval(timer);
+    };
   });
   const up = status();
   return (
@@ -68,7 +80,7 @@ function App() {
       <Scroll class="flex-1">
       <View class="gap-2 px-4 pb-6 pt-1">
         {note() ? <Banner text={note() ?? ""} /> : null}
-        {up ? null : <Offline />}
+        {up || servers().length > 0 ? null : <Offline />}
         {up && servers().length === 0 && !sheet() ? <Empty /> : null}
         {servers().map((server) => (
           <ServerRow server={server} />
@@ -87,9 +99,11 @@ function Header(props: { up: Status | null }) {
       <View class="min-w-0 flex-1 gap-0.5">
         <Text class="text-[15px] font-semibold tracking-tight text-foreground">Library</Text>
         <Text class="text-[12px] text-muted-foreground" style={{ numberOfLines: 1 }}>
-          {props.up
-            ? `${props.up.enabled} of ${props.up.servers} behind the proxy · ${address}`
-            : "the daemon is not running"}
+          {servers().length > 0
+            ? `${servers().filter((row) => row.enabled).length} of ${servers().length} behind the proxy · ${daemon()}/mcp`
+            : props.up
+              ? `0 of 0 behind the proxy · ${address}`
+              : "the daemon is not running"}
         </Text>
       </View>
       <Press label={sheet() ? "Close" : "Add server"} primary onPress={() => sheet.set(!sheet())} />
@@ -108,9 +122,9 @@ function Banner(props: { text: string }) {
 function Offline() {
   return (
     <View class="gap-1.5 rounded-xl border border-border bg-card px-4 py-3.5">
-      <Text class="text-[13.5px] font-medium text-foreground">Start the daemon, then this list fills in.</Text>
+      <Text class="text-[13.5px] font-medium text-foreground">Starting the daemon.</Text>
       <Text class="text-[12.5px] leading-5 text-muted-foreground">
-        loom serve · the window reads the daemon, it does not start it
+        The app starts its own daemon. This stays only while it has not answered yet.
       </Text>
     </View>
   );
@@ -158,8 +172,7 @@ function ServerRow(props: { server: ServerRow }) {
   return (
     <View class="overflow-hidden rounded-xl border border-border bg-card">
       <View class="flex-row items-center gap-3 px-3.5 py-3">
-        <View
-          role="button"
+        <Button
           accessibilityLabel={server.name}
           onPress={() => toggleRow(server.name)}
           class="min-w-0 flex-1 flex-row items-center gap-3 active:opacity-70"
@@ -173,7 +186,7 @@ function ServerRow(props: { server: ServerRow }) {
               {server.about || how(server) || server.transport}
             </Text>
           </View>
-        </View>
+        </Button>
         <Switch
           checked={server.enabled}
           onChange={({ checked }) => toggle(checked)}
@@ -226,11 +239,18 @@ function Meta(props: { k: string; v: string }) {
   );
 }
 
+/** `github__create_issue` is the command `loom call github create-issue`. */
+function commandOf(routerName: string): string {
+  const [server, tool] = routerName.split("__");
+  if (!tool) return `loom call ${routerName}`;
+  return `loom call ${server} ${tool.replaceAll("_", "-")}`;
+}
+
 function ToolLine(props: { tool: ToolRow }) {
   const args = Object.keys(props.tool.inputSchema?.properties ?? {});
   return (
     <View class="gap-0.5 rounded-lg bg-secondary px-2.5 py-1.5">
-      <Text class="font-mono text-[11.5px] text-foreground">{props.tool.name}</Text>
+      <Text class="font-mono text-[11.5px] text-foreground">{commandOf(props.tool.name)}</Text>
       <Text class="text-[11.5px] text-muted-foreground" style={{ numberOfLines: 1 }}>
         {props.tool.description || (args.length ? args.join(", ") : "no arguments")}
       </Text>
@@ -245,16 +265,32 @@ function AddSheet() {
     const stdio = kind() === "stdio" ? splitCommand(command()) : null;
     if (kind() === "stdio" && !stdio) return say(new Error("say the command"));
     if (kind() === "http" && !url().trim()) return say(new Error("say the URL"));
+    const secret = token().trim();
     const body =
       kind() === "stdio" && stdio
-        ? { name: serverName, enabled: true, transport: "stdio" as const, ...stdio, about: about().trim() || undefined }
-        : { name: serverName, enabled: true, transport: "http" as const, url: url().trim(), about: about().trim() || undefined };
+        ? {
+            name: serverName,
+            enabled: true,
+            transport: "stdio" as const,
+            ...stdio,
+            env: secret ? { AUTHORIZATION: `Bearer ${secret}` } : undefined,
+            about: about().trim() || undefined,
+          }
+        : {
+            name: serverName,
+            enabled: true,
+            transport: "http" as const,
+            url: url().trim(),
+            headers: secret ? { Authorization: `Bearer ${secret}` } : undefined,
+            about: about().trim() || undefined,
+          };
     try {
       await api.add(daemon().replace(/\/$/, ""), body);
       name.set("");
       command.set("");
       url.set("");
       about.set("");
+      token.set("");
       sheet.set(false);
       note.set(`added ${serverName}`);
       await refresh();
@@ -291,6 +327,14 @@ function AddSheet() {
           />
         </Labeled>
       )}
+      <Labeled label="Token">
+        <Input
+          value={token()}
+          onChange={({ value }) => token.set(value)}
+          placeholder="optional, sent as Authorization: Bearer"
+          class={field}
+        />
+      </Labeled>
       <Labeled label="What it is for">
         <Input
           value={about()}
@@ -300,8 +344,12 @@ function AddSheet() {
         />
       </Labeled>
       <View class="flex-row justify-end gap-2 pt-1">
-        <Press label="Cancel" onPress={() => sheet.set(false)} />
-        <Press label="Add" primary onPress={submit} />
+        <Button accessibilityLabel="Cancel" onPress={() => sheet.set(false)} class="rounded-lg bg-secondary px-3 py-1.5">
+          <Text class="text-[12.5px] font-medium text-secondary-foreground">Cancel</Text>
+        </Button>
+        <Button accessibilityLabel="Add" onPress={submit} class="rounded-lg bg-primary px-3 py-1.5">
+          <Text class="text-[12.5px] font-medium text-primary-foreground">Add</Text>
+        </Button>
       </View>
     </View>
   );

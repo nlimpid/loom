@@ -11,6 +11,7 @@
 //!   POST /api/servers/<name>/enabled   {"enabled": true|false}
 //!   DELETE /api/servers/<name>
 //!   GET  /api/tools      the tools the proxy is serving right now
+//!   POST /api/call       run one tool: {"name","arguments"} against the live schema
 //!
 //! CORS is open for loopback only. The window runs in the same process's
 //! machine; a page from anywhere else is refused by the bind address.
@@ -20,6 +21,7 @@ use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
 
+use crate::commands::CommandSpec;
 use crate::config::Config;
 use crate::config::ServerConfig;
 use crate::config::{self};
@@ -39,6 +41,13 @@ pub struct StatusBody {
 #[derive(Debug, Deserialize)]
 struct EnabledBody {
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CallBody {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
 }
 
 /// One request the HTTP server already parsed. `path` has no query.
@@ -90,6 +99,7 @@ pub async fn handle(pool: &Pool, req: ControlRequest<'_>) -> ControlResponse {
             }
         }
         ("GET", "/api/tools") => tools(pool).await,
+        ("POST", "/api/call") => call_tool(pool, req.body).await,
         ("OPTIONS", p) if p.starts_with("/api/") => ControlResponse {
             status: 204,
             body: Vec::new(),
@@ -176,6 +186,71 @@ async fn tools(pool: &Pool) -> ControlResponse {
     let listed = pool.list_all().await;
     let tools: Vec<Value> = listed.iter().map(tool_to_json).collect();
     ControlResponse::json(200, &json!({"tools": tools}))
+}
+
+/// Run one tool. The CLI has already checked the flags against the schema
+/// this same list would return. The call still goes under the name the
+/// client sent, so a schema that changed between the check and the call
+/// reaches the backend, and the result says which name is listed now.
+async fn call_tool(pool: &Pool, body: &[u8]) -> ControlResponse {
+    let body: CallBody = match serde_json::from_slice(body) {
+        Ok(b) => b,
+        Err(e) => return ControlResponse::error(400, format!("invalid call: {e}")),
+    };
+    if body.name.is_empty() {
+        return ControlResponse::error(400, "a call needs a tool name");
+    }
+    match pool.call(&body.name, body.arguments).await {
+        Ok(result) => ControlResponse::json(200, &result),
+        Err(e) => ControlResponse::error(502, e.to_string()),
+    }
+}
+
+/// The command surface, from the tools the daemon is serving right now.
+/// A server that cannot be listed contributes nothing, the same rule as
+/// `tools/list`.
+pub async fn command_specs(pool: &Pool) -> Vec<CommandSpec> {
+    pool.list_all()
+        .await
+        .into_iter()
+        .map(|tool| CommandSpec {
+            server: tool.server,
+            tool: tool.tool,
+            router_name: tool.router_name,
+            description: tool.spec.description.unwrap_or_default(),
+            schema: tool
+                .spec
+                .input_schema
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+        })
+        .collect()
+}
+
+/// One listed tool, as `GET /api/tools` returns it, as a command spec.
+/// The router name is `<server>__<tool>`; the server is the part before
+/// the first separator, which is how the daemon named it.
+pub fn spec_from_tool(value: &Value) -> Option<CommandSpec> {
+    let router_name = value.get("name")?.as_str()?.to_string();
+    let (server, tool) = router_name.split_once(crate::names::SEP)?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    let description = value
+        .get("description")
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .to_string();
+    let schema = value
+        .get("inputSchema")
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    Some(CommandSpec {
+        server: server.to_string(),
+        tool: tool.to_string(),
+        router_name,
+        description,
+        schema,
+    })
 }
 
 async fn write_and_apply(pool: &Pool, cfg: &Config) -> ControlResponse {

@@ -1,9 +1,12 @@
 {
   "name": "loom",
   "id": "dev.nsh.loom",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "build": 1,
   "theme": "theme.json",
+  "dependencies": {
+    "loom-native": { "path": "ext/loom-native" }
+  },
   "window": {
     "title": "loom",
     "defaultSize": { "width": 920, "height": 640 },

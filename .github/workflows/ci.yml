@@ -25,6 +25,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the daemon the app starts
+        run: cargo build --locked --release && mkdir -p macos/bin && cp target/release/loom macos/bin/loom
       - name: Install nsh
         run: curl -fsSL https://nsh.dev/install.sh | sh
       - name: Type check

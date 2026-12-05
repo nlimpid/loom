@@ -14,12 +14,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
 use loom::config;
 use loom::config::ServerConfig;
 use loom::pool;
 use loom::server;
+use serde_json::json;
+use serde_json::Value;
 
 use crate::cli::Cli;
 use crate::cli::Command;
@@ -55,6 +58,8 @@ async fn main() -> Result<()> {
             println!("reloaded {}", config::config_path().display());
             Ok(())
         }
+        Command::Call { words } => call(words),
+        Command::Install { bin } => install(bin),
     }
 }
 
@@ -201,6 +206,214 @@ fn servers(cmd: ServerCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Ask the daemon what the schema is now, check the flags against it, and
+/// only then call. The words are `server tool --flag value`, or one router
+/// name. Help prints the schema and does not call.
+fn call(words: Vec<String>) -> Result<()> {
+    let cfg = cli::read_config().unwrap_or_default();
+    let base = cli::daemon_url(&cfg);
+    let tools = http_get(&format!("{base}/api/tools"))
+        .context("the daemon is not running; open the app, or run `loom serve`")?;
+    let listed = tools
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .ok_or_else(|| anyhow::anyhow!("the daemon returned no tool list"))?;
+    let specs: Vec<loom::commands::CommandSpec> = listed
+        .iter()
+        .filter_map(loom::control::spec_from_tool)
+        .collect();
+    if specs.is_empty() {
+        anyhow::bail!(
+            "the daemon is serving no tools. add a server, and check that it answers tools/list"
+        );
+    }
+    let (name, rest) = split_tool(&words, &specs)?;
+    let invocation = loom::commands::parse_flags(&rest)?;
+    let spec =
+        loom::commands::resolve(&specs, &name.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no tool {}; `loom call` lists what the daemon is serving",
+                    name.join(" ")
+                )
+            })?;
+    if invocation.help {
+        println!("{}", loom::commands::help_text(spec));
+        return Ok(());
+    }
+    let checked = loom::commands::check(spec, &invocation).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let result = http_post(
+        &format!("{base}/api/call"),
+        &json!({"name": checked.router_name, "arguments": checked.arguments}),
+    )?;
+    print_call_result(&result);
+    Ok(())
+}
+
+/// The tool name is every word before the first flag. One word may be the
+/// router name; two words are `server tool`.
+fn split_tool(
+    words: &[String],
+    specs: &[loom::commands::CommandSpec],
+) -> Result<(Vec<String>, Vec<String>)> {
+    if words.is_empty() {
+        anyhow::bail!("usage: loom call <server> <tool> [--flag value]…");
+    }
+    let flag_at = words.iter().position(|w| w == "--" || w.starts_with('-'));
+    let name_end = flag_at.unwrap_or(words.len());
+    if name_end == 0 {
+        anyhow::bail!("usage: loom call <server> <tool> [--flag value]…");
+    }
+    let name = words[..name_end].to_vec();
+    let refs: Vec<&str> = name.iter().map(|s| s.as_str()).collect();
+    if loom::commands::resolve(specs, &refs).is_none() && name.len() == 1 && !specs.is_empty() {
+        let known: Vec<_> = specs
+            .iter()
+            .map(|s| s.router_name.replace("__", " "))
+            .collect();
+        anyhow::bail!("no tool {}. serving: {}", name[0], known.join(", "));
+    }
+    Ok((name, words[name_end..].to_vec()))
+}
+
+fn print_call_result(result: &Value) {
+    if let Some(text) = result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(|t| t.as_str())
+    {
+        println!("{text}");
+        return;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(result).unwrap_or_default()
+    );
+}
+
+/// Write a shim per tool. The shim execs this binary's `call`, so the
+/// schema check stays in one place.
+fn install(bin: Option<PathBuf>) -> Result<()> {
+    let cfg = cli::read_config().unwrap_or_default();
+    let base = cli::daemon_url(&cfg);
+    let tools = http_get(&format!("{base}/api/tools"))
+        .context("the daemon is not running; open the app, or run `loom serve`")?;
+    let listed = tools
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let dir = bin.unwrap_or_else(|| config::state_dir().join("bin"));
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let loom = std::env::current_exe().context("finding the loom binary")?;
+    let mut wrote = 0;
+    for value in &listed {
+        let Some(spec) = loom::control::spec_from_tool(value) else {
+            continue;
+        };
+        let path = dir.join(loom::commands::shim_name(&spec));
+        let body = loom::commands::shim(&loom.display().to_string(), &spec);
+        std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms)?;
+        }
+        wrote += 1;
+    }
+    println!("{wrote} command(s) in {}", dir.display());
+    println!("add that directory to PATH. a schema change needs no reinstall.");
+    Ok(())
+}
+
+fn http_get(url: &str) -> Result<Value> {
+    http_exchange("GET", url, None)
+}
+
+fn http_post(url: &str, body: &Value) -> Result<Value> {
+    http_exchange("POST", url, Some(body))
+}
+
+fn http_exchange(method: &str, url: &str, body: Option<&Value>) -> Result<Value> {
+    let (host, port, path) = split_http(url)?;
+    let addr = format!("{host}:{port}");
+    let mut stream = std::net::TcpStream::connect(&addr)
+        .with_context(|| format!("connecting to the daemon at {addr}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let bytes = body
+        .map(|b| serde_json::to_vec(b).unwrap_or_default())
+        .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    use std::io::Read;
+    use std::io::Write;
+    stream.write_all(req.as_bytes())?;
+    stream.write_all(&bytes)?;
+    // Read until Content-Length bytes have arrived. The daemon may keep the
+    // socket open, and a command cannot wait for it to close.
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut need = None;
+    loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if need.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let len = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|n| n.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                need = Some(pos + 4 + len);
+            }
+        }
+        if let Some(total) = need {
+            if buf.len() >= total {
+                buf.truncate(total);
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let value: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let message = value
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("the daemon refused the call");
+        anyhow::bail!("{message}");
+    }
+    Ok(value)
+}
+
+fn split_http(url: &str) -> Result<(String, u16, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("loom talks to its daemon over http, not {url}"))?;
+    let (addr, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("{url}: expected host:port"))?;
+    Ok((host.to_string(), port.parse()?, format!("/{path}")))
 }
 
 fn status() -> Result<()> {

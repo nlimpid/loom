@@ -62,6 +62,27 @@ pub enum Command {
     Status,
     /// Tell a running daemon to reload loom.json.
     Reload,
+    /// Run a tool by the schema the daemon has now.
+    ///
+    /// `loom call github create-issue --title bug` asks the daemon for the
+    /// tool's current input schema, refuses a flag that schema no longer
+    /// has, and only then calls. A schema change needs no new binary.
+    /// Everything after `call` is the tool and its flags, so a flag is
+    /// never read as a loom option.
+    Call {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<String>,
+    },
+    /// Write one shim per tool the daemon is serving.
+    ///
+    /// A shim does not carry a schema. It execs `loom call`, which reads
+    /// the schema at the call. Run again after adding a server; a schema
+    /// change does not need it.
+    Install {
+        /// Directory to write the shims into. Default: `~/.config/loom/bin`.
+        #[arg(long)]
+        bin: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -210,6 +231,20 @@ pub fn mcp_entry(cfg: &Config) -> String {
         }
     }))
     .unwrap_or_default()
+}
+
+/// Where a running daemon answers. The saved file says the port; a daemon
+/// started with `--addr` may differ, and `LOOM_URL` is that case.
+pub fn daemon_url(cfg: &Config) -> String {
+    if let Ok(url) = std::env::var("LOOM_URL") {
+        return url.trim_end_matches('/').to_string();
+    }
+    let host = if cfg.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        cfg.host.as_str()
+    };
+    format!("http://{host}:{}", cfg.port)
 }
 
 pub fn touch_config() -> Result<()> {

@@ -139,7 +139,16 @@ impl Front {
             };
             let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
             let (method, path, headers) = parse_request(&head);
-            let len = content_length(&headers);
+            // A GET carries no body. The window sends `content-type` on
+            // every call, and a request that omitted Content-Length used to
+            // be read as length 0 only when the header was absent. When the
+            // header is absent on a GET, there is still no body: waiting for
+            // one is what left the window's status call hanging.
+            let len = if method == "GET" || method == "DELETE" {
+                0
+            } else {
+                content_length(&headers)
+            };
             let total = header_end + 4 + len;
             if buf.len() < total {
                 continue;
@@ -262,7 +271,7 @@ impl Front {
     ) -> anyhow::Result<()> {
         let response = control::handle(&self.pool, ControlRequest { method, path, body }).await;
         let head = format!(
-            "HTTP/1.1 {} OK\r\ncontent-type: {}\r\ncontent-length: {}\r\naccess-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, DELETE, OPTIONS\r\naccess-control-allow-headers: content-type\r\nconnection: keep-alive\r\n\r\n",
+            "HTTP/1.1 {} OK\r\ncontent-type: {}\r\ncontent-length: {}\r\naccess-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, DELETE, OPTIONS\r\naccess-control-allow-headers: content-type\r\nconnection: close\r\n\r\n",
             response.status,
             response.content_type,
             response.body.len()

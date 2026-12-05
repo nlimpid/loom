@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "loom-native",
+      "version": "0.1.0",
+      "path": "ext/loom-native",
+      "module": "loom-native"
+    }
+  ]
+}

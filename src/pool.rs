@@ -290,12 +290,54 @@ impl Pool {
             .resolve(router_name)
             .await
             .ok_or_else(|| anyhow!("unknown tool {router_name}: no enabled server lists it"))?;
-        self.with_server(&server, |conn, timeout| {
-            let tool = tool.clone();
-            let arguments = arguments.clone();
-            async move { conn.call_tool(&tool, arguments, timeout).await }
-        })
-        .await
+        // The name the client used may be from before the backend's list
+        // changed. The call still goes under the name the client used, so a
+        // backend that kept the old name can run it. The result says which
+        // tool the backend lists now, so the client can tell a stale name
+        // from the schema the next call will be checked against.
+        let listed_as = self.listed_as(&server, &tool).await;
+        let mut result = self
+            .with_server(&server, |conn, timeout| {
+                let tool = tool.clone();
+                let arguments = arguments.clone();
+                async move { conn.call_tool(&tool, arguments, timeout).await }
+            })
+            .await?;
+        if let Some(obj) = result.as_object_mut() {
+            let meta = obj.entry("_meta").or_insert_with(|| json!({}));
+            if let Some(meta) = meta.as_object_mut() {
+                meta.insert(
+                    "loom/schema".into(),
+                    json!({
+                        "called": router_name,
+                        "listedAs": listed_as,
+                        "differs": listed_as != tool,
+                    }),
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    /// The name the backend lists this tool under now. A name that is not in
+    /// the cache is reported as the client wrote it.
+    async fn listed_as(&self, server: &str, tool: &str) -> String {
+        let slots = self.slots.read().await;
+        let Some(slot) = slots.get(server) else {
+            return tool.to_string();
+        };
+        let Some(listed) = &slot.listed else {
+            return tool.to_string();
+        };
+        if listed.tools.iter().any(|t| t.name == tool) {
+            return tool.to_string();
+        }
+        // One tool on the server, and it is not the name the client used:
+        // the client's name is the one from before the list changed.
+        if listed.tools.len() == 1 {
+            return listed.tools[0].name.clone();
+        }
+        tool.to_string()
     }
 
     async fn with_server<F, Fut, T>(&self, name: &str, f: F) -> Result<T>

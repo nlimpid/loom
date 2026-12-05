@@ -12,16 +12,29 @@
 //! only refreshes tools when the server says it can still does.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use serde_json::json;
+use serde_json::Value;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::sync::broadcast;
+use tokio::sync::mpsc;
+use tokio::sync::Mutex;
 
-use crate::pool::{self, Pool, SchemaNotice};
-use crate::protocol::{self, Message, RpcError};
+use crate::control;
+use crate::control::ControlRequest;
+use crate::pool::Pool;
+use crate::pool::SchemaNotice;
+use crate::pool::{self};
+use crate::protocol::Message;
+use crate::protocol::RpcError;
+use crate::protocol::{self};
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -121,7 +134,9 @@ impl Front {
                 let _ = write_response(&mut writer, 413, &[], b"body too large").await;
                 break;
             }
-            let Some(header_end) = find_header_end(&buf) else { continue };
+            let Some(header_end) = find_header_end(&buf) else {
+                continue;
+            };
             let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
             let (method, path, headers) = parse_request(&head);
             let len = content_length(&headers);
@@ -131,7 +146,8 @@ impl Front {
             }
             let body = buf[header_end + 4..total].to_vec();
             buf.drain(..total);
-            self.dispatch(&mut writer, &method, &path, &headers, &body).await?;
+            self.dispatch(&mut writer, &method, &path, &headers, &body)
+                .await?;
         }
         Ok(())
     }
@@ -147,6 +163,9 @@ impl Front {
         if path != "/mcp" && path != "/mcp/" {
             if path == "/health" {
                 return write_response(writer, 200, &[], b"ok").await;
+            }
+            if control::is_control(path) {
+                return self.control(writer, method, path, body).await;
             }
             return write_response(writer, 404, &[], b"loom serves MCP at /mcp\n").await;
         }
@@ -188,7 +207,9 @@ impl Front {
         writer.write_all(b": loom\n\n").await?;
         while let Some(note) = rx.recv().await {
             let data = serde_json::to_string(&note).unwrap_or_default();
-            writer.write_all(format!("event: message\ndata: {data}\n\n").as_bytes()).await?;
+            writer
+                .write_all(format!("event: message\ndata: {data}\n\n").as_bytes())
+                .await?;
             writer.flush().await?;
         }
         Ok(())
@@ -216,7 +237,8 @@ impl Front {
             if msg.method.as_deref() == Some("notifications/initialized") {
                 self.mark_initialized(&session_id).await;
             }
-            return write_response(writer, 202, &[(SESSION_HEADER, session_id.as_str())], b"").await;
+            return write_response(writer, 202, &[(SESSION_HEADER, session_id.as_str())], b"")
+                .await;
         }
         let id = msg.id.clone().unwrap_or(Value::Null);
         let method = msg.method.clone().unwrap_or_default();
@@ -229,6 +251,26 @@ impl Front {
             self.mark_initialized(&session_id).await;
         }
         write_json(writer, 200, &session_id, &payload).await
+    }
+
+    async fn control(
+        &self,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> anyhow::Result<()> {
+        let response = control::handle(&self.pool, ControlRequest { method, path, body }).await;
+        let head = format!(
+            "HTTP/1.1 {} OK\r\ncontent-type: {}\r\ncontent-length: {}\r\naccess-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, DELETE, OPTIONS\r\naccess-control-allow-headers: content-type\r\nconnection: keep-alive\r\n\r\n",
+            response.status,
+            response.content_type,
+            response.body.len()
+        );
+        writer.write_all(head.as_bytes()).await?;
+        writer.write_all(&response.body).await?;
+        writer.flush().await?;
+        Ok(())
     }
 
     fn new_session(&self) -> (String, bool) {
@@ -245,11 +287,22 @@ impl Front {
             // Nobody is reading this session's stream. Drain so fanout's
             // try_send doesn't fill the buffer forever.
             tokio::spawn(async move { while rx.recv().await.is_some() {} });
-            sessions.insert(id.to_string(), Session { tx, initialized: true });
+            sessions.insert(
+                id.to_string(),
+                Session {
+                    tx,
+                    initialized: true,
+                },
+            );
         }
     }
 
-    async fn handle(&self, _session: &str, method: &str, params: Option<Value>) -> Result<Value, RpcError> {
+    async fn handle(
+        &self,
+        _session: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
         match method {
             "initialize" => {
                 let client_version = params
@@ -308,7 +361,10 @@ pub async fn serve_stdio(pool: Arc<Pool>) -> anyhow::Result<()> {
         let (tx, rx) = mpsc::channel(32);
         front.sessions.lock().await.insert(
             session.clone(),
-            Session { tx, initialized: true },
+            Session {
+                tx,
+                initialized: true,
+            },
         );
         rx
     };
@@ -355,7 +411,13 @@ fn parse_request(head: &str) -> (String, String, HashMap<String, String>) {
     let request = lines.next().unwrap_or("");
     let mut parts = request.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+    let path = parts
+        .next()
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -366,7 +428,10 @@ fn parse_request(head: &str) -> (String, String, HashMap<String, String>) {
 }
 
 fn content_length(headers: &HashMap<String, String>) -> usize {
-    headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)
+    headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 async fn write_json(

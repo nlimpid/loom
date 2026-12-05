@@ -1,0 +1,12 @@
+{
+  "name": "loom",
+  "id": "dev.nsh.loom",
+  "version": "0.1.0",
+  "build": 1,
+  "theme": "theme.json",
+  "window": {
+    "title": "loom",
+    "defaultSize": { "width": 920, "height": 640 },
+    "minSize": { "width": 720, "height": 480 }
+  }
+}

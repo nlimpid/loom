@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  daemon:
+    name: daemon
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --locked --release
+
+  macos:
+    name: macOS app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install nsh
+        run: curl -fsSL https://nsh.dev/install.sh | sh
+      - name: Type check
+        working-directory: macos
+        run: "$HOME/.local/bin/nsh check ."
+      - name: Package
+        working-directory: macos
+        run: "$HOME/.local/bin/nsh package --target macos"
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: loom-macos
+          path: macos/.nsh/out/loom.app
+          if-no-files-found: error

@@ -7,6 +7,14 @@ license = "MIT"
 rust-version = "1.80"
 publish = false
 
+[lints.rust]
+unknown_lints = "deny"
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+
 [[bin]]
 name = "loom"
 path = "src/main.rs"

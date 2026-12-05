@@ -14,15 +14,25 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
-use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use anyhow::anyhow;
+use anyhow::Result;
+use serde_json::json;
+use serde_json::Value;
+use tokio::sync::broadcast;
+use tokio::sync::mpsc;
+use tokio::sync::RwLock;
 
-use crate::backend::{next_generation, Connection, ListedTools, SchemaEvent};
-use crate::config::{Config, ServerConfig};
-use crate::names::{self, SEP};
+use crate::backend::next_generation;
+use crate::backend::Connection;
+use crate::backend::ListedTools;
+use crate::backend::SchemaEvent;
+use crate::config::Config;
+use crate::config::ServerConfig;
+use crate::names::SEP;
+use crate::names::{self};
 use crate::protocol::Tool;
 
 /// Notices a slow client can miss before it has to list again. Missing one
@@ -276,9 +286,10 @@ impl Pool {
     }
 
     pub async fn call(&self, router_name: &str, arguments: Value) -> Result<Value> {
-        let (server, tool) = self.resolve(router_name).await.ok_or_else(|| {
-            anyhow!("unknown tool {router_name}: no enabled server lists it")
-        })?;
+        let (server, tool) = self
+            .resolve(router_name)
+            .await
+            .ok_or_else(|| anyhow!("unknown tool {router_name}: no enabled server lists it"))?;
         self.with_server(&server, |conn, timeout| {
             let tool = tool.clone();
             let arguments = arguments.clone();
@@ -322,9 +333,15 @@ impl Pool {
         {
             let slots = self.slots.read().await;
             for name in &names {
-                let Some(slot) = slots.get(name) else { continue };
+                let Some(slot) = slots.get(name) else {
+                    continue;
+                };
                 let Some(listed) = &slot.listed else { continue };
-                if let Some(t) = listed.tools.iter().find(|t| names::router_name(name, &t.name) == router_name) {
+                if let Some(t) = listed
+                    .tools
+                    .iter()
+                    .find(|t| names::router_name(name, &t.name) == router_name)
+                {
                     return Some((name.clone(), t.name.clone()));
                 }
             }
@@ -338,7 +355,11 @@ impl Pool {
         }
         for name in names {
             if let Ok(listed) = self.tools_of(&name).await {
-                if let Some(t) = listed.tools.iter().find(|t| names::router_name(&name, &t.name) == router_name) {
+                if let Some(t) = listed
+                    .tools
+                    .iter()
+                    .find(|t| names::router_name(&name, &t.name) == router_name)
+                {
                     return Some((name, t.name.clone()));
                 }
             }
@@ -440,7 +461,8 @@ pub fn tool_to_json(tool: &ExposedTool) -> Value {
     let mut spec = serde_json::to_value(&tool.spec).unwrap_or_else(|_| json!({}));
     if let Some(obj) = spec.as_object_mut() {
         obj.insert("name".into(), Value::String(tool.router_name.clone()));
-        obj.entry("inputSchema").or_insert_with(|| json!({"type": "object", "properties": {}}));
+        obj.entry("inputSchema")
+            .or_insert_with(|| json!({"type": "object", "properties": {}}));
     }
     spec
 }
@@ -451,12 +473,14 @@ pub fn sep() -> &'static str {
 
 /// A config that points one stdio server at `program`. Test-only so an
 /// integration test can drive the pool without writing `loom.json`.
-pub fn test_config(program: &std::path::Path) -> crate::config::Config {
-    use crate::config::{Config, ServerConfig};
+pub fn test_config(program: &std::path::Path) -> Config {
     let mut server = ServerConfig::blank();
     server.name = "docs".into();
     server.command = Some("python3".into());
     server.args = vec![program.display().to_string()];
     server.about = Some("a fake that grows its schema".into());
-    Config { servers: vec![server], ..Config::default() }
+    Config {
+        servers: vec![server],
+        ..Config::default()
+    }
 }

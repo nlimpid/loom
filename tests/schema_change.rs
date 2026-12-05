@@ -77,13 +77,21 @@ for line in sys.stdin:
         .expect("schema notice");
     assert_eq!(notice.server, "docs");
     assert!(
-        notice.tools.iter().any(|t| t.spec.input_schema.as_ref().and_then(|s| s["properties"].get("limit")).is_some()),
+        notice.tools.iter().any(|t| t
+            .spec
+            .input_schema
+            .as_ref()
+            .and_then(|s| s["properties"].get("limit"))
+            .is_some()),
         "the notice carries the grown schema, not the one the client already has"
     );
 
     let second = pool.list_all().await;
     let after = second[0].spec.input_schema.clone().unwrap();
-    assert!(after["properties"].get("limit").is_some(), "tools/list after the notice is the new schema");
+    assert!(
+        after["properties"].get("limit").is_some(),
+        "tools/list after the notice is the new schema"
+    );
     assert_ne!(before, after);
 
     pool.shutdown().await;

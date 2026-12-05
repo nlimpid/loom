@@ -10,25 +10,27 @@
 
 mod cli;
 
-use loom::config;
-use loom::pool;
-use loom::server;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-
-use crate::cli::{Cli, Command, ServerCmd};
+use loom::config;
 use loom::config::ServerConfig;
+use loom::pool;
+use loom::server;
+
+use crate::cli::Cli;
+use crate::cli::Command;
+use crate::cli::ServerCmd;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "loom=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "loom=info".into()),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -77,7 +79,10 @@ async fn serve(addr: Option<String>, lan: bool, stdio: bool) -> Result<()> {
         return server::serve_stdio(pool).await;
     }
     let listen = cfg.listen_addr();
-    eprintln!("loom serving {} server(s) at http://{listen}/mcp", cfg.enabled().count());
+    eprintln!(
+        "loom serving {} server(s) at http://{listen}/mcp",
+        cfg.enabled().count()
+    );
     let front = server::Front::new(pool);
     front.serve(&listen).await
 }
@@ -125,7 +130,13 @@ fn servers(cmd: ServerCmd) -> Result<()> {
             }
             Ok(())
         }
-        ServerCmd::Add { name, about, env, cwd, command } => {
+        ServerCmd::Add {
+            name,
+            about,
+            env,
+            cwd,
+            command,
+        } => {
             if command.is_empty() {
                 anyhow::bail!("usage: loom server add <name> -- <command> [args…]");
             }
@@ -147,7 +158,13 @@ fn servers(cmd: ServerCmd) -> Result<()> {
             println!("added. a running daemon reloads on its own.");
             Ok(())
         }
-        ServerCmd::AddUrl { name, url, transport, about, headers } => {
+        ServerCmd::AddUrl {
+            name,
+            url,
+            transport,
+            about,
+            headers,
+        } => {
             let server = ServerConfig {
                 name,
                 enabled: true,
@@ -201,8 +218,9 @@ fn status() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use loom::config::Config;
+
+    use super::*;
 
     #[test]
     fn config_round_trips_a_server() {

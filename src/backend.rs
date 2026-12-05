@@ -13,18 +13,34 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::AtomicI64;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use anyhow::anyhow;
+use anyhow::Context;
+use anyhow::Result;
+use serde_json::json;
+use serde_json::Value;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::process::Child;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::sync::Mutex;
 
-use crate::config::{ServerConfig, Transport};
-use crate::protocol::{Message, Tool, ToolList};
+use crate::config::ServerConfig;
+use crate::config::Transport;
+use crate::protocol;
+use crate::protocol::Message;
+use crate::protocol::RpcError;
+use crate::protocol::Tool;
+use crate::protocol::ToolList;
+use crate::protocol::PROTOCOL_VERSION;
 
 const MAX_TOOL_PAGES: usize = 32;
 
@@ -55,7 +71,8 @@ impl ListedTools {
 }
 
 pub fn fingerprint_of(tools: &[Tool]) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hash;
+    use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for t in tools {
         t.fingerprint().hash(&mut h);
@@ -98,7 +115,12 @@ impl Connection {
         }
     }
 
-    pub async fn request(&self, method: &str, params: Option<Value>, timeout: Duration) -> Result<Value> {
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let id = next_id();
         let msg = Message::request(id.clone(), method, params);
         let raw = serde_json::to_vec(&msg)?;
@@ -114,10 +136,26 @@ impl Connection {
             .map_err(|_| anyhow!("{}: connection closed", self.server))?;
         let reply = tokio::time::timeout(timeout, rx)
             .await
-            .map_err(|_| anyhow!("{}: {method} did not answer in {}s", self.server, timeout.as_secs()))?
-            .map_err(|_| anyhow!("{}: connection closed while waiting for {method}", self.server))??;
+            .map_err(|_| {
+                anyhow!(
+                    "{}: {method} did not answer in {}s",
+                    self.server,
+                    timeout.as_secs()
+                )
+            })?
+            .map_err(|_| {
+                anyhow!(
+                    "{}: connection closed while waiting for {method}",
+                    self.server
+                )
+            })??;
         if let Some(err) = reply.error {
-            return Err(anyhow!("{}: {method}: {} ({})", self.server, err.message, err.code));
+            return Err(anyhow!(
+                "{}: {method}: {} ({})",
+                self.server,
+                err.message,
+                err.code
+            ));
         }
         Ok(reply.result.unwrap_or(Value::Null))
     }
@@ -137,7 +175,7 @@ impl Connection {
             .request(
                 "initialize",
                 Some(json!({
-                    "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+                    "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": true}},
                     "clientInfo": {"name": "loom", "version": env!("CARGO_PKG_VERSION")}
                 })),
@@ -145,7 +183,9 @@ impl Connection {
             )
             .await?;
         // Best-effort. A server that doesn't want the notification still works.
-        let _ = self.notify("notifications/initialized", Some(json!({}))).await;
+        let _ = self
+            .notify("notifications/initialized", Some(json!({})))
+            .await;
         Ok(result)
     }
 
@@ -159,14 +199,21 @@ impl Connection {
             let page: ToolList = serde_json::from_value(result).unwrap_or_default();
             all.extend(page.tools);
             match page.next_cursor {
-                Some(next) if Some(&next) != cursor.as_ref() && !next.is_empty() => cursor = Some(next),
+                Some(next) if Some(&next) != cursor.as_ref() && !next.is_empty() => {
+                    cursor = Some(next)
+                }
                 _ => break,
             }
         }
         Ok(ListedTools::from_tools(all))
     }
 
-    pub async fn call_tool(&self, name: &str, arguments: Value, timeout: Duration) -> Result<Value> {
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         self.request(
             "tools/call",
             Some(json!({"name": name, "arguments": arguments})),
@@ -240,7 +287,11 @@ async fn dial_stdio(
     Ok(conn)
 }
 
-fn spawn_writer(name: String, mut stdin: tokio::process::ChildStdin, mut rx: mpsc::Receiver<Vec<u8>>) {
+fn spawn_writer(
+    name: String,
+    mut stdin: tokio::process::ChildStdin,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
     tokio::spawn(async move {
         while let Some(mut bytes) = rx.recv().await {
             if !bytes.ends_with(b"\n") {
@@ -285,7 +336,12 @@ fn spawn_stdio_reader(
     });
 }
 
-async fn handle_incoming(name: &str, msg: Message, inner: &ConnInner, changed: &mpsc::Sender<SchemaEvent>) {
+async fn handle_incoming(
+    name: &str,
+    msg: Message,
+    inner: &ConnInner,
+    changed: &mpsc::Sender<SchemaEvent>,
+) {
     if msg.is_response() {
         if let Some(id) = &msg.id {
             let pending = inner.pending.lock().await.remove(&id_key(id));
@@ -298,19 +354,19 @@ async fn handle_incoming(name: &str, msg: Message, inner: &ConnInner, changed: &
     let method = msg.method.as_deref().unwrap_or("");
     if method == "notifications/tools/list_changed" {
         let _ = changed
-            .send(SchemaEvent::Changed { server: name.to_string(), fingerprint: 0 })
+            .send(SchemaEvent::Changed {
+                server: name.to_string(),
+                fingerprint: 0,
+            })
             .await;
         return;
     }
     // A request from the server. Answer ping; refuse the rest, as magpie's hub does.
     if let Some(id) = msg.id.clone() {
         let reply = if method == "ping" {
-            crate::protocol::ok(id, json!({}))
+            protocol::ok(id, json!({}))
         } else {
-            crate::protocol::err(
-                id,
-                crate::protocol::RpcError::method_not_found(method),
-            )
+            protocol::err(id, RpcError::method_not_found(method))
         };
         if let Ok(bytes) = serde_json::to_vec(&reply) {
             let _ = inner.send.send(bytes).await;
@@ -419,11 +475,18 @@ async fn http_post(
     if let Some(sid) = resp_headers.get("mcp-session-id") {
         *session.lock().await = Some(sid.clone());
     }
-    let ctype = resp_headers.get("content-type").map(|s| s.as_str()).unwrap_or("");
+    let ctype = resp_headers
+        .get("content-type")
+        .map(|s| s.as_str())
+        .unwrap_or("");
     if ctype.contains("text/event-stream") {
-        Ok(HttpReply::Sse(parse_sse(&String::from_utf8_lossy(&resp_body))))
+        Ok(HttpReply::Sse(parse_sse(&String::from_utf8_lossy(
+            &resp_body,
+        ))))
     } else {
-        Ok(HttpReply::Json(String::from_utf8_lossy(&resp_body).into_owned()))
+        Ok(HttpReply::Json(
+            String::from_utf8_lossy(&resp_body).into_owned(),
+        ))
     }
 }
 
@@ -453,7 +516,9 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl> {
     })
 }
 
-async fn read_http(stream: &mut tokio::net::TcpStream) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
+async fn read_http(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
@@ -478,7 +543,12 @@ async fn read_http(stream: &mut tokio::net::TcpStream) -> Result<(u16, HashMap<S
     let body = buf[header_end + 4..].to_vec();
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or("");
-    let status: u16 = status_line.split_whitespace().nth(1).unwrap_or("0").parse().unwrap_or(0);
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -566,7 +636,10 @@ async fn dial_sse(
                     let text = String::from_utf8_lossy(&buf);
                     if text.contains("notifications/tools/list_changed") {
                         let _ = changed_bg
-                            .send(SchemaEvent::Changed { server: name.clone(), fingerprint: 0 })
+                            .send(SchemaEvent::Changed {
+                                server: name.clone(),
+                                fingerprint: 0,
+                            })
                             .await;
                         buf.clear();
                     }
@@ -649,7 +722,9 @@ mod tests {
             name: "echo".into(),
             title: None,
             description: None,
-            input_schema: Some(json!({"type": "object", "properties": {"text": {"type": "string"}}})),
+            input_schema: Some(
+                json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+            ),
             output_schema: None,
             annotations: None,
             meta: None,

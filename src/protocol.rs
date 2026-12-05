@@ -4,8 +4,10 @@
 //! `resources/list` and `prompts/list` empty so a client that asks anyway
 //! does not treat the server as broken.
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::json;
+use serde_json::Value;
 
 pub const JSONRPC: &str = "2.0";
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -75,7 +77,11 @@ pub struct RpcError {
 
 impl RpcError {
     pub fn new(code: i64, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), data: None }
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
     }
 
     pub fn parse() -> Self {
@@ -113,9 +119,17 @@ pub struct Tool {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(rename = "inputSchema", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "inputSchema",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub input_schema: Option<Value>,
-    #[serde(rename = "outputSchema", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "outputSchema",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Value>,
@@ -144,7 +158,11 @@ impl Tool {
 pub struct ToolList {
     #[serde(default)]
     pub tools: Vec<Tool>,
-    #[serde(rename = "nextCursor", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "nextCursor",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_cursor: Option<String>,
 }
 
@@ -157,7 +175,12 @@ pub fn tool_result_text(text: &str, is_error: bool) -> Value {
 
 /// Initialize result. `listChanged` is always advertised: a backend can
 /// change its schema after the client has listed, and loom forwards that.
-pub fn initialize_result(name: &str, version: &str, instructions: &str, client_version: &str) -> Value {
+pub fn initialize_result(
+    name: &str,
+    version: &str,
+    instructions: &str,
+    client_version: &str,
+) -> Value {
     let negotiated = if SUPPORTED_VERSIONS.contains(&client_version) {
         client_version
     } else {
@@ -191,7 +214,9 @@ mod tests {
             meta: None,
         };
         let mut b = a.clone();
-        b.input_schema = Some(json!({"type": "object", "properties": {"q": {"type": "string"}, "limit": {"type": "integer"}}}));
+        b.input_schema = Some(
+            json!({"type": "object", "properties": {"q": {"type": "string"}, "limit": {"type": "integer"}}}),
+        );
         assert_ne!(a.fingerprint(), b.fingerprint());
         assert_eq!(a.fingerprint(), a.clone().fingerprint());
     }

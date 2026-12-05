@@ -7,13 +7,23 @@
 
 use std::path::PathBuf;
 
-use anyhow::{anyhow, Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::anyhow;
+use anyhow::Context;
+use anyhow::Result;
+use clap::Parser;
+use clap::Subcommand;
 
-use crate::config::{self, Config, ServerConfig, Transport};
+use crate::config::Config;
+use crate::config::ServerConfig;
+use crate::config::Transport;
+use crate::config::{self};
 
 #[derive(Parser)]
-#[command(name = "loom", version, about = "MCP proxy daemon. One server in front of many, with live tool schemas.")]
+#[command(
+    name = "loom",
+    version,
+    about = "MCP proxy daemon. One server in front of many, with live tool schemas."
+)]
 pub struct Cli {
     /// State directory. Defaults to `$LOOM_HOME` or `~/.config/loom`.
     #[arg(long, global = true)]
@@ -88,10 +98,16 @@ pub enum ServerCmd {
         headers: Vec<String>,
     },
     /// Remove a server.
-    Remove { name: String },
+    Remove {
+        name: String,
+    },
     /// Enable or disable a server without removing it.
-    Enable { name: String },
-    Disable { name: String },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
 }
 
 pub fn apply_home(home: &Option<PathBuf>) {
@@ -143,7 +159,9 @@ pub fn remove(cfg: &mut Config, name: &str) -> Result<()> {
 pub fn parse_env(pairs: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
     for pair in pairs {
-        let (k, v) = pair.split_once('=').ok_or_else(|| anyhow!("--env {pair}: expected KEY=VALUE"))?;
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--env {pair}: expected KEY=VALUE"))?;
         if k.is_empty() {
             anyhow::bail!("--env {pair}: empty key");
         }
@@ -174,7 +192,11 @@ pub fn transport_of(name: &str) -> Result<Transport> {
 
 /// The URL an agent uses. Local unless the saved host says otherwise.
 pub fn mcp_url(cfg: &Config) -> String {
-    let host = if cfg.host == "0.0.0.0" { "127.0.0.1" } else { &cfg.host };
+    let host = if cfg.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        &cfg.host
+    };
     format!("http://{host}:{}/mcp", cfg.port)
 }
 
@@ -200,5 +222,3 @@ pub fn touch_config() -> Result<()> {
     let cfg: Config = serde_json::from_str(&text).context("loom.json")?;
     config::save(&path, &cfg)
 }
-
-

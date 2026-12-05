@@ -75,11 +75,35 @@ A backend changes its tools in either of two ways, and both are forwarded:
 - No HTTPS to a backend. Put TLS in front of loom, or point it at `http://`.
 - One set of servers for every client. Magpie's per-agent ticks and per-project sets are not here.
 
+## The Mac app
+
+`macos/` is a [Native Shell](https://nsh.dev) window. It talks to the daemon's control API and never starts the process.
+
+```sh
+loom serve
+cd macos && nsh run --target macos
+```
+
+The window is one list, in the shape of magpie's Library page: a row per server, a mark that is filled when the server is on and hollow when it is off, and the address of the proxy in the header. Opening a row shows the command and the tools the daemon is serving, each named `<server>__<tool>` with the description the backend gave. Add server writes `loom.json` through `POST /api/servers`, and the daemon applies it at once.
+
+The control API, on the same port as `/mcp`:
+
+| | |
+| --- | --- |
+| `GET /api/status` | Whether the daemon is up, where it listens, the MCP URL |
+| `GET /api/servers` | The configured servers. Header values are not returned |
+| `POST /api/servers` | Add or replace one |
+| `POST /api/servers/<name>/enabled` | `{"enabled": true}` |
+| `DELETE /api/servers/<name>` | Remove one |
+| `GET /api/tools` | The tools being served, as a client would list them |
+
 ## Layout
 
 | | |
 | --- | --- |
-| `src/server.rs` | Streamable HTTP at `/mcp`, and the stdio adapter |
+| `src/server.rs` | Streamable HTTP at `/mcp`, the control API, and the stdio adapter |
+| `src/control.rs` | The routes the Mac app calls |
+| `macos/` | The Native Shell window |
 | `src/pool.rs` | One connection per server, the cache, the schema bus |
 | `src/backend.rs` | stdio, Streamable HTTP, and SSE |
 | `src/names.rs` | `<server>__<tool>`, the same rule magpie's hub uses |

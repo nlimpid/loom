@@ -1,0 +1,242 @@
+//! Daemon configuration.
+//!
+//! One file, `loom.json`, next to the state directory (default
+//! `~/.config/loom`). Servers are stdio commands or HTTP/SSE URLs. The
+//! file is the source of truth; the running daemon reloads it when the
+//! CLI writes it, and again on `SIGHUP`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_PORT: u16 = 3427;
+pub const CONFIG_FILE: &str = "loom.json";
+pub const STATE_DIR_ENV: &str = "LOOM_HOME";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Config {
+    /// Where the daemon listens. `127.0.0.1` unless `serve --lan`.
+    #[serde(default = "default_host")]
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    /// Idle time before a stdio backend is stopped. The next call starts it again.
+    #[serde(default = "default_idle_secs", rename = "idleSecs")]
+    pub idle_secs: u64,
+    /// How long a backend may take to answer one request.
+    #[serde(default = "default_call_secs", rename = "callSecs")]
+    pub call_secs: u64,
+    #[serde(default)]
+    pub servers: Vec<ServerConfig>,
+}
+
+fn default_host() -> String {
+    "127.0.0.1".into()
+}
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+fn default_idle_secs() -> u64 {
+    600
+}
+fn default_call_secs() -> u64 {
+    50
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            host: default_host(),
+            port: default_port(),
+            idle_secs: default_idle_secs(),
+            call_secs: default_call_secs(),
+            servers: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn listen_addr(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    pub fn server(&self, name: &str) -> Option<&ServerConfig> {
+        self.servers.iter().find(|s| s.name == name)
+    }
+
+    pub fn enabled(&self) -> impl Iterator<Item = &ServerConfig> {
+        self.servers.iter().filter(|s| s.enabled)
+    }
+}
+
+/// One backend. `command` is a stdio server; `url` is Streamable HTTP
+/// (`http` / `https`) or the older SSE transport (`sse`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ServerConfig {
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// `stdio` (default when `command` is set), `http`, or `sse`.
+    #[serde(default)]
+    pub transport: Transport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// What this server is for, shown in `initialize` instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+impl ServerConfig {
+    /// An empty server, for tests that fill in the fields they care about.
+    pub fn blank() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            transport: Transport::Stdio,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            about: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Stdio,
+    Http,
+    Sse,
+}
+
+impl ServerConfig {
+    pub fn resolved_transport(&self) -> Transport {
+        if self.transport != Transport::Stdio {
+            return self.transport;
+        }
+        match self.url.as_deref() {
+            Some(u) if u.starts_with("http://") || u.starts_with("https://") => Transport::Http,
+            Some(_) => Transport::Sse,
+            None => Transport::Stdio,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.len() > 48 {
+            anyhow::bail!("server name must be 1 to 48 characters");
+        }
+        if !self.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            anyhow::bail!("server name {:?} may only use letters, digits, '-' and '_'", self.name);
+        }
+        match self.resolved_transport() {
+            Transport::Stdio if self.command.as_deref().unwrap_or("").is_empty() => {
+                anyhow::bail!("server {} needs a command", self.name)
+            }
+            Transport::Http | Transport::Sse if self.url.as_deref().unwrap_or("").is_empty() => {
+                anyhow::bail!("server {} needs a url", self.name)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+pub fn state_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os(STATE_DIR_ENV) {
+        return PathBuf::from(home);
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(config).join("loom");
+    }
+    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
+    PathBuf::from(home).join(".config").join("loom")
+}
+
+pub fn config_path() -> PathBuf {
+    state_dir().join(CONFIG_FILE)
+}
+
+pub fn load(path: &Path) -> Result<Config> {
+    if !path.exists() {
+        return Ok(Config::default());
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let cfg: Config = serde_json::from_str(&text)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    for s in &cfg.servers {
+        s.validate()?;
+    }
+    Ok(cfg)
+}
+
+pub fn save(path: &Path, cfg: &Config) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(cfg)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text + "\n").with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_follows_url_when_unset() {
+        let s = ServerConfig {
+            name: "docs".into(),
+            enabled: true,
+            transport: Transport::Stdio,
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: None,
+            url: Some("https://example.test/mcp".into()),
+            headers: BTreeMap::new(),
+            about: None,
+        };
+        assert_eq!(s.resolved_transport(), Transport::Http);
+        s.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_a_bad_name() {
+        let s = ServerConfig {
+            name: "has space".into(),
+            enabled: true,
+            transport: Transport::Stdio,
+            command: Some("echo".into()),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            about: None,
+        };
+        assert!(s.validate().is_err());
+    }
+}

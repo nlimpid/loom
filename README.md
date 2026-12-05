@@ -1,0 +1,100 @@
+# loom
+
+A local MCP proxy. One daemon, one Streamable HTTP endpoint, many backends. When a backend changes a tool's input schema, every connected client is told.
+
+```
+agent  ──HTTP──▶  loom :3427/mcp  ──stdio/http──▶  github
+                                      ──stdio/http──▶  linear
+                                      ──stdio/http──▶  …
+```
+
+An agent that takes an MCP server is given one entry, `loom`. Each backend tool is named `<server>__<tool>`. The schema the client sees is the schema the backend listed, not a rewritten one. When that schema changes, loom sends `notifications/tools/list_changed` and the next `tools/list` is the schema a call will be checked against.
+
+This is the part of [magpie](https://github.com/yetone/magpie)'s MCP hub worth keeping on its own: one process in front of every server, a cached `tools/list` that is dropped when the server says `notifications/tools/list_changed`, and `listChanged: true` advertised at `initialize` so a client that only refreshes when the server says it can still does. Magpie does the first in `internal/library/mcp_hub.go` and the last in `internal/claudebridge/mcp.go`. Loom is that, as a Rust daemon, without the rest of magpie.
+
+## Install
+
+```sh
+cargo install --path .
+```
+
+Rust 1.80 or newer.
+
+## Use
+
+```sh
+loom server add github -- npx -y @modelcontextprotocol/server-github
+loom server add-url docs https://example.test/mcp --about "project docs"
+loom serve
+loom mcp          # the JSON entry an agent pastes into its config
+```
+
+`loom mcp` prints:
+
+```json
+{
+  "mcpServers": {
+    "loom": { "type": "http", "url": "http://127.0.0.1:3427/mcp" }
+  }
+}
+```
+
+`loom serve --stdio` speaks the same protocol on stdin and stdout, for an agent that only spawns a command. `loom serve --lan` listens on `0.0.0.0`.
+
+Servers live in `~/.config/loom/loom.json` (`$LOOM_HOME` or `$XDG_CONFIG_HOME/loom` override it). `loom server add` writes that file. A running daemon notices the write and reloads; a server whose command, args, env or URL changed is stopped and started again on the next call. `loom reload` rewrites the file in place, which is the same signal.
+
+| Command | What it does |
+| --- | --- |
+| `loom serve [--addr host:port] [--lan] [--stdio]` | Run the daemon |
+| `loom server add <name> -- <command> [args…]` | Add a stdio server. `--env KEY=VALUE`, `--cwd`, `--about` |
+| `loom server add-url <name> <url>` | Add a Streamable HTTP server. `--transport sse` for the older transport. `--header 'Name: Value'` |
+| `loom server list` | Show configured servers |
+| `loom server remove <name>` | Remove one |
+| `loom server enable\|disable <name>` | Leave it configured but stop serving it |
+| `loom mcp [--format url]` | Print the entry, or just the URL |
+| `loom status` | Where it listens and which servers are on |
+| `loom reload` | Ask a running daemon to re-read `loom.json` |
+
+A stdio server is started on the first list or call and stopped after `idleSecs` (600) with nothing in flight. The tools it listed are kept, so a later list does not start it again; the next call does. A server that died is started again on that call.
+
+## Dynamic schemas
+
+`initialize` answers with `capabilities.tools.listChanged: true`.
+
+A backend changes its tools in either of two ways, and both are forwarded:
+
+- It sends `notifications/tools/list_changed`. Loom drops that server's cached list, asks again, and sends the same notification to every client that has initialized. A client holding the SSE stream (`GET /mcp`) receives it as an event. A client that only POSTs learns on its next `tools/list`, which is no longer the cached one.
+- It says nothing, but the next `tools/list` differs. The cache is replaced. A call to a tool that was not in the client's last list still resolves: `<server>__<tool>` is enough, so a tool that appeared in the change can be called before the client has listed again.
+
+`tools/call` of an unknown name comes back as an MCP tool error, not a transport error, naming the tool. A backend that cannot be reached is left out of `tools/list`, not failed as a whole.
+
+## What it does not do
+
+- No resources or prompts. `resources/list` and `prompts/list` answer empty.
+- No OAuth. An HTTP backend takes the headers you set with `--header`.
+- No HTTPS to a backend. Put TLS in front of loom, or point it at `http://`.
+- One set of servers for every client. Magpie's per-agent ticks and per-project sets are not here.
+
+## Layout
+
+| | |
+| --- | --- |
+| `src/server.rs` | Streamable HTTP at `/mcp`, and the stdio adapter |
+| `src/pool.rs` | One connection per server, the cache, the schema bus |
+| `src/backend.rs` | stdio, Streamable HTTP, and SSE |
+| `src/names.rs` | `<server>__<tool>`, the same rule magpie's hub uses |
+| `src/protocol.rs` | JSON-RPC and the MCP messages loom speaks |
+| `src/config.rs` | `loom.json` |
+| `src/cli.rs`, `src/main.rs` | The command |
+
+## Tests
+
+```sh
+cargo test
+```
+
+`tests/schema_change.rs` starts a backend that grows a tool's `inputSchema` and sends `notifications/tools/list_changed`. The pool's notice carries the grown schema, and the next `tools/list` is that schema, not the one from before the call. `tests/http_roundtrip.rs` does `initialize`, `tools/list` and `tools/call` over HTTP.
+
+## License
+
+[MIT](LICENSE)

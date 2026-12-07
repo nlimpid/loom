@@ -1,6 +1,6 @@
 [package]
 name = "loom"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 description = "A local MCP proxy daemon. One Streamable HTTP server in front of many backends, with live tool-schema changes."
 license = "MIT"

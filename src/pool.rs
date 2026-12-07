@@ -30,6 +30,7 @@ use crate::backend::{next_generation, Connection, ListedTools, SchemaEvent};
 use crate::config::{self, Config, ServerConfig};
 use crate::names::{self, SEP};
 use crate::protocol::{RpcError, Tool};
+use crate::saved;
 use crate::store::Store;
 
 /// Notices a slow client can miss before it has to list again. Missing one
@@ -135,14 +136,18 @@ pub struct Pool {
     /// reading the environment at refresh time would race a test that
     /// points its own login at a temporary directory.
     store_path: std::path::PathBuf,
+    /// `loom.json`, which a refresh rewrites with the new bearer.
+    config_path: std::path::PathBuf,
+    /// `schemas/` next to the login database: each server's last list, so
+    /// a restarted daemon answers `tools/list` without starting anything.
+    schemas_dir: std::path::PathBuf,
 }
 
 impl Pool {
-    pub async fn start(cfg: &Config) -> Arc<Self> {
-        Self::start_at(cfg, &crate::store::db_path()).await
-    }
-
-    pub async fn start_at(cfg: &Config, store_path: &std::path::Path) -> Arc<Self> {
+    /// `state_dir` holds `loom.json`, `loom.db` and `schemas/`. The daemon
+    /// passes `config::state_dir()`; a test passes its own directory, so it
+    /// never writes into the user's and never shares one with another test.
+    pub async fn start(cfg: &Config, state_dir: &std::path::Path) -> Arc<Self> {
         let (schema_tx, _) = broadcast::channel(SCHEMA_BUS);
         let (events, mut event_rx) = mpsc::channel::<SchemaEvent>(64);
         let pool = Arc::new_cyclic(|me| Self {
@@ -155,8 +160,13 @@ impl Pool {
             schema_tx,
             events,
             refresh_locks: Mutex::new(HashMap::new()),
-            store_path: store_path.to_path_buf(),
+            store_path: state_dir.join("loom.db"),
+            config_path: state_dir.join(config::CONFIG_FILE),
+            schemas_dir: state_dir.join("schemas"),
         });
+        // Removals and renames while no daemon ran; `apply_config` handles
+        // the ones made while this one runs.
+        saved::sweep(&pool.schemas_dir, cfg);
         pool.apply_config(cfg).await;
         let worker = pool.clone();
         tokio::spawn(async move {
@@ -178,6 +188,8 @@ impl Pool {
     /// Replace the set of servers. A server whose command, args, env, cwd,
     /// url or headers changed is a new server: its connection is dropped
     /// and the next call starts it again. Disabled or removed servers stop.
+    /// A removed server's saved list is deleted, and so is the list of a
+    /// name that now points at another backend. A disabled server keeps it.
     pub async fn apply_config(&self, cfg: &Config) {
         *self.idle.write().await = Duration::from_secs(cfg.idle_secs.max(1));
         *self.call_timeout.write().await = Duration::from_secs(cfg.call_secs.max(1));
@@ -187,6 +199,7 @@ impl Pool {
         let mut old = self.slots.write().await;
         let mut next = HashMap::new();
         let mut stopped: Vec<Arc<Connection>> = Vec::new();
+        let mut forget: Vec<String> = Vec::new();
         for server in cfg.enabled() {
             if let Some(mut slot) = old.remove(&server.name) {
                 if same_backend(&slot.cfg, server) {
@@ -197,16 +210,33 @@ impl Pool {
                 if let Some(conn) = slot.conn.take() {
                     stopped.push(conn);
                 }
+                saved::remove(&self.schemas_dir, &server.name);
             }
-            next.insert(server.name.clone(), fresh_slot(server.clone()));
+            let mut slot = fresh_slot(server.clone());
+            // A list read from disk has generation 0, which no connection
+            // has, so it is never trusted: a list answers from it, and the
+            // first call lists again through `store_listed`, which tells
+            // the clients when the server changed while loom was down.
+            if let Some(found) = saved::load(&self.schemas_dir, server) {
+                slot.listed = Some(Listed { tools: found.tools, at: Instant::now(), generation: 0, stale: None });
+                slot.previous = found.previous;
+                slot.changed_at = found.changed_at;
+            }
+            next.insert(server.name.clone(), slot);
         }
-        for (_, slot) in old.drain() {
+        for (name, slot) in old.drain() {
             if let Some(conn) = slot.conn {
                 stopped.push(conn);
+            }
+            if cfg.server(&name).is_none() {
+                forget.push(name);
             }
         }
         *old = next;
         drop(old);
+        for name in forget {
+            saved::remove(&self.schemas_dir, &name);
+        }
         for conn in stopped {
             conn.shutdown().await;
         }
@@ -416,7 +446,7 @@ impl Pool {
             return Err(anyhow!("{name}: the login was removed while refreshing"));
         };
         if current.refresh_token != grant.refresh_token {
-            let cfg = config::load(&config::config_path())?;
+            let cfg = config::load(&self.config_path)?;
             return Store::configured_bearer(&cfg, name)
                 .ok_or_else(|| anyhow!("{name}: refreshed, but no bearer was saved"));
         }
@@ -430,7 +460,7 @@ impl Pool {
                 let store = Store::open(&self.store_path)?;
                 let tools = store.status(name)?.and_then(|s| s.tools).unwrap_or(0);
                 store.signed_in(
-                    &config::config_path(),
+                    &self.config_path,
                     name,
                     &fresh.access_token,
                     Some(&fresh.refresh_token),
@@ -584,6 +614,7 @@ impl Pool {
             let mut slots = self.slots.write().await;
             let Some(slot) = slots.get_mut(name) else { return listed };
             let old = slot.listed.take();
+            let first = old.is_none();
             // A list_changed that arrived after this list was asked for
             // still stands.
             listed.stale = old.as_ref().and_then(|o| o.stale).filter(|at| *at > asked);
@@ -600,8 +631,20 @@ impl Pool {
             if slot.busy == 0 {
                 slot.idle_since = Some(Instant::now());
             }
-            changed
+            // A list the file already holds is not written again.
+            let save = (changed || first).then(|| saved::Saved {
+                tools: listed.tools.clone(),
+                previous: slot.previous.clone(),
+                changed_at: slot.changed_at,
+            });
+            (changed, save.map(|save| (slot.cfg.clone(), save)))
         };
+        let (changed, save) = changed;
+        if let Some((cfg, save)) = save {
+            if let Err(e) = saved::save(&self.schemas_dir, &cfg, &save) {
+                tracing::warn!(server = %name, "could not save the tool list: {e}");
+            }
+        }
         if changed {
             tracing::info!(server = %name, "tools/list changed");
             self.broadcast_server(name, &listed.tools);

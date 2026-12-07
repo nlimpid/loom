@@ -90,7 +90,7 @@ async fn serve(addr: Option<String>, lan: bool, stdio: bool) -> Result<()> {
         cfg.host = host.to_string();
         cfg.port = port.parse()?;
     }
-    let pool = pool::Pool::start(&cfg).await;
+    let pool = pool::Pool::start(&cfg, &config::state_dir()).await;
     let path = config::config_path();
     if !stdio {
         watch_config(pool.clone(), path);

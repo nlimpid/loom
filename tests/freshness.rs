@@ -125,7 +125,7 @@ fn alive(pid: &str) -> bool {
 #[tokio::test]
 async fn a_silent_schema_change_is_noticed_after_revalidate_secs() {
     let fake = Fake::new("silent");
-    let pool = loom::Pool::start(&fake.config(|c| c.revalidate_secs = 1)).await;
+    let pool = loom::Pool::start(&fake.config(|c| c.revalidate_secs = 1), &fake.dir).await;
     let mut bus = pool.subscribe();
     assert_eq!(required_of(&pool.list_all().await), json!(["q"]));
 
@@ -148,7 +148,7 @@ async fn a_silent_schema_change_is_noticed_after_revalidate_secs() {
 #[tokio::test]
 async fn a_list_does_not_start_a_stopped_server() {
     let fake = Fake::new("stopped");
-    let pool = loom::Pool::start(&fake.config(|c| c.idle_secs = 1)).await;
+    let pool = loom::Pool::start(&fake.config(|c| c.idle_secs = 1), &fake.dir).await;
     assert_eq!(pool.list_all().await.len(), 1);
     let pid = fake.log()[0].trim_start_matches("start ").to_string();
 
@@ -166,7 +166,7 @@ async fn a_list_does_not_start_a_stopped_server() {
 #[tokio::test]
 async fn a_call_after_a_restart_is_checked_against_the_new_schema() {
     let fake = Fake::new("restart");
-    let pool = loom::Pool::start(&fake.config(|_| {})).await;
+    let pool = loom::Pool::start(&fake.config(|_| {}), &fake.dir).await;
     let mut bus = pool.subscribe();
     assert_eq!(required_of(&pool.list_all().await), json!(["q"]));
 
@@ -189,7 +189,7 @@ async fn a_call_after_a_restart_is_checked_against_the_new_schema() {
 #[tokio::test]
 async fn a_crashed_backend_is_started_again_on_the_next_call() {
     let fake = Fake::new("crash");
-    let pool = loom::Pool::start(&fake.config(|_| {})).await;
+    let pool = loom::Pool::start(&fake.config(|_| {}), &fake.dir).await;
     pool.call("docs__search", json!({"q": "x"})).await.unwrap();
     assert!(pool.call("docs__crash", json!({})).await.is_err());
 
@@ -206,7 +206,7 @@ async fn a_crashed_backend_is_started_again_on_the_next_call() {
 async fn a_failing_server_is_not_dialed_again_within_retry_secs() {
     let fake = Fake::new("failing");
     std::fs::write(fake.dir.join("fail"), "").unwrap();
-    let pool = loom::Pool::start(&fake.config(|c| c.retry_secs = 60)).await;
+    let pool = loom::Pool::start(&fake.config(|c| c.retry_secs = 60), &fake.dir).await;
 
     assert!(pool.list_all().await.is_empty());
     let failed = pool.list_failures().await;
@@ -224,7 +224,7 @@ async fn a_failing_server_is_not_dialed_again_within_retry_secs() {
 #[tokio::test]
 async fn two_calls_cause_one_re_list() {
     let fake = Fake::new("two");
-    let pool = loom::Pool::start(&fake.config(|_| {})).await;
+    let pool = loom::Pool::start(&fake.config(|_| {}), &fake.dir).await;
     pool.list_all().await;
     assert!(pool.call("docs__crash", json!({})).await.is_err());
 
@@ -241,7 +241,7 @@ async fn two_calls_cause_one_re_list() {
 #[tokio::test]
 async fn a_rejected_call_carries_the_schema_change() {
     let fake = Fake::new("rejected");
-    let pool = loom::Pool::start(&fake.config(|_| {})).await;
+    let pool = loom::Pool::start(&fake.config(|_| {}), &fake.dir).await;
     pool.list_all().await;
     fake.schema(&["q", "limit"]);
     // Older than the two seconds under which a list is not asked again.

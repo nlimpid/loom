@@ -129,11 +129,7 @@ async fn a_rejected_token_is_refreshed_and_the_list_succeeds() {
         )
         .unwrap();
 
-    let pool = loom::Pool::start_at(
-        &loom::config::load(&dir.join("loom.json")).unwrap(),
-        &dir.join("loom.db"),
-    )
-    .await;
+    let pool = loom::Pool::start(&loom::config::load(&dir.join("loom.json")).unwrap(), &dir).await;
     let tools = pool.list_all().await;
     let trace = seen.lock().unwrap().join("\n");
     let failures = pool.list_failures().await;

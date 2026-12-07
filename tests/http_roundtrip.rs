@@ -104,7 +104,7 @@ for line in sys.stdin:
     .unwrap();
 
     let cfg = loom::test_config(&fake);
-    let pool = loom::Pool::start(&cfg).await;
+    let pool = loom::Pool::start(&cfg, &dir).await;
     let front = loom::server::Front::new(pool);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();

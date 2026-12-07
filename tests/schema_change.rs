@@ -54,7 +54,7 @@ for line in sys.stdin:
     .unwrap();
 
     let cfg = loom::test_config(&fake);
-    let pool = loom::Pool::start(&cfg).await;
+    let pool = loom::Pool::start(&cfg, &dir).await;
     let mut bus = pool.subscribe();
 
     let first = pool.list_all().await;

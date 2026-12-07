@@ -43,7 +43,7 @@ async fn daemon(name: &str, token: Option<&str>) -> (String, PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     let fake = dir.join("fake.py");
     std::fs::write(&fake, FAKE).unwrap();
-    let pool = loom::Pool::start(&loom::test_config(&fake)).await;
+    let pool = loom::Pool::start(&loom::test_config(&fake), &dir).await;
     let front = match token {
         Some(token) => loom::server::Front::lan(pool, token.to_string()),
         None => loom::server::Front::new(pool),

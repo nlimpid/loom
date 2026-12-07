@@ -11,6 +11,7 @@ pub mod names;
 pub mod pool;
 pub mod protocol;
 pub mod schema_diff;
+pub mod saved;
 pub mod server;
 pub mod store;
 

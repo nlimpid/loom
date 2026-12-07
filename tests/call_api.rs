@@ -65,7 +65,7 @@ impl Fixture {
             server.validate().unwrap();
             cfg.servers.push(server);
         }
-        let pool = loom::Pool::start_at(&cfg, &dir.join("loom.db")).await;
+        let pool = loom::Pool::start(&cfg, &dir).await;
         Self { dir, pool }
     }
 

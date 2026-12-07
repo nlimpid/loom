@@ -88,7 +88,9 @@ async fn official_everything_server_lists_calls_and_notifies() {
         return;
     };
 
-    let pool = loom::Pool::start(&config_for(&node, &entry)).await;
+    let dir = std::env::temp_dir().join(format!("loom-everything-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pool = loom::Pool::start(&config_for(&node, &entry), &dir).await;
     let mut bus = pool.subscribe();
 
     let listed = pool.list_all().await;
@@ -159,4 +161,5 @@ async fn official_everything_server_lists_calls_and_notifies() {
     assert!(again.iter().any(|t| t.router_name == "everything__echo"));
 
     pool.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

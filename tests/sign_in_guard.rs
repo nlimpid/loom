@@ -40,7 +40,7 @@ async fn the_sign_in_pages_need_the_token_behind_a_public_url() {
     std::env::remove_var("PUBLIC_URL");
 
     let token = "c".repeat(64);
-    let pool = loom::Pool::start(&loom::config::Config::default()).await;
+    let pool = loom::Pool::start(&loom::config::Config::default(), &dir).await;
     let front = loom::server::Front::local(pool, token.clone());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();

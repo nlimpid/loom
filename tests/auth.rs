@@ -43,7 +43,13 @@ async fn pool_of(server: ServerConfig) -> std::sync::Arc<loom::Pool> {
         servers: vec![server],
         ..Config::default()
     };
-    loom::Pool::start(&cfg).await
+    // Each test gets its own state directory, so none writes into the
+    // user's and parallel tests do not share one.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("loom-auth-state-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    loom::Pool::start(&cfg, &dir).await
 }
 
 async fn failure(server: ServerConfig) -> String {

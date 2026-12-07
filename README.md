@@ -82,6 +82,8 @@ When a backend rejects a call (JSON-RPC `-32602` or `-32601`, or a result with `
 
 `tools/call` of an unknown name comes back as an MCP tool error, not a transport error, naming the tool. A backend that cannot be reached is left out of `tools/list`, not failed as a whole. Servers are listed at the same time, so one slow server does not hold the others.
 
+Each server's last list, and the previous list with when it changed, is saved to `schemas/<server>.json` in the state directory. A restarted daemon answers `tools/list` from those files without starting any server. The first call to a server lists it again before the call is sent; when the list differs from the saved one, clients are told, the same as for any other change. A file saved for a different command or URL under the same name is ignored. Removing a server, or pointing its name at another command or URL, deletes its file; disabling it does not. Files for names no longer in `loom.json` are deleted when the daemon starts.
+
 ### From the command line
 
 `loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]` is one `POST /api/call` to the running daemon. The daemon reads the flags against that server's schema as it is now, so the flags a tool takes are the ones it lists today. Only the named server is started or listed. `loom call <server> <tool> --help` prints the schema as flags.
@@ -108,6 +110,7 @@ When a backend rejects a call (JSON-RPC `-32602` or `-32601`, or a result with `
 | --- | --- |
 | `src/server.rs` | Streamable HTTP at `/mcp`, and the stdio adapter |
 | `src/pool.rs` | One connection per server, the cache, the schema bus |
+| `src/saved.rs` | Each server's last tool list, on disk |
 | `src/backend.rs` | stdio, Streamable HTTP, and SSE |
 | `src/schema_diff.rs` | What changed between two `inputSchema`s, and the wording for an argument a tool does not take |
 | `src/names.rs` | `<server>__<tool>`, the same rule magpie's hub uses |

@@ -115,7 +115,12 @@ impl Connection {
         let reply = tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| anyhow!("{}: {method} did not answer in {}s", self.server, timeout.as_secs()))?
-            .map_err(|_| anyhow!("{}: connection closed while waiting for {method}", self.server))??;
+            .map_err(|_| anyhow!("{}: connection closed while waiting for {method}", self.server))?;
+        // The worker reports its own failure, a 401 included, through the
+        // same channel. That is the error the caller should see: wrapping
+        // it as a closed connection would hide the status the refresh
+        // decision is made on.
+        let reply = reply.map_err(|e| anyhow!(e.to_string()))?;
         if let Some(err) = reply.error {
             return Err(anyhow!("{}: {method}: {} ({})", self.server, err.message, err.code));
         }
@@ -548,8 +553,12 @@ fn body_complete(buf: &[u8]) -> bool {
         }
     });
     match len {
+        // A length says when to stop. No length means the body runs until
+        // the server closes, which is what a chunked response does; treating
+        // that as already finished returns the headers and then waits on a
+        // connection the server is still writing to.
         Some(n) => buf.len() >= header_end + 4 + n,
-        None => true,
+        None => false,
     }
 }
 

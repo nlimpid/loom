@@ -16,14 +16,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 
 use crate::backend::{next_generation, Connection, ListedTools, SchemaEvent};
-use crate::config::{Config, ServerConfig};
+use crate::config::{self, Config, ServerConfig};
 use crate::names::{self, SEP};
 use crate::protocol::Tool;
+use crate::store::Store;
 
 /// Notices a slow client can miss before it has to list again. Missing one
 /// is safe: the next `tools/list` is current, and `tools/call` does not
@@ -63,10 +64,22 @@ pub struct Pool {
     call_timeout: RwLock<Duration>,
     schema_tx: broadcast::Sender<SchemaNotice>,
     events: mpsc::Sender<SchemaEvent>,
+    /// One refresh at a time per server. Linear rotates the refresh token,
+    /// so two callers posting the same one leaves the slower holding a
+    /// token the server already replaced.
+    refresh_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Where the login database is. The daemon and a test both set it;
+    /// reading the environment at refresh time would race a test that
+    /// points its own login at a temporary directory.
+    store_path: std::path::PathBuf,
 }
 
 impl Pool {
     pub async fn start(cfg: &Config) -> Arc<Self> {
+        Self::start_at(cfg, &crate::store::db_path()).await
+    }
+
+    pub async fn start_at(cfg: &Config, store_path: &std::path::Path) -> Arc<Self> {
         let (schema_tx, _) = broadcast::channel(SCHEMA_BUS);
         let (events, mut event_rx) = mpsc::channel::<SchemaEvent>(64);
         let pool = Arc::new(Self {
@@ -75,6 +88,8 @@ impl Pool {
             call_timeout: RwLock::new(Duration::from_secs(cfg.call_secs.max(1))),
             schema_tx,
             events,
+            refresh_locks: Mutex::new(HashMap::new()),
+            store_path: store_path.to_path_buf(),
         });
         pool.apply_config(cfg).await;
         let worker = pool.clone();
@@ -207,10 +222,43 @@ impl Pool {
                 .cfg
                 .clone()
         };
+        let mut cfg = cfg;
+        // A token inside its last minute is refreshed before the dial, so
+        // the connection is opened with a bearer the server will accept.
+        // A server with no refresh token dials as it is.
+        if let Some(bearer) = self.fresh_bearer(&cfg.name).await? {
+            cfg.headers.insert("Authorization".into(), format!("Bearer {bearer}"));
+        }
         let generation = next_generation();
         let conn = Arc::new(Connection::dial(&cfg, self.events.clone(), generation).await?);
         let timeout = *self.call_timeout.read().await;
-        conn.initialize(timeout).await?;
+        // Initialize is the first request, so an expired token fails here,
+        // before tools/list is ever sent. Refresh once and dial again; a
+        // second rejection is the server's answer.
+        if let Err(e) = conn.initialize(timeout).await {
+            conn.shutdown().await;
+            if !stale_token(&e) {
+                return Err(e);
+            }
+            let bearer = match self.refresh_after_rejection(name).await {
+                Ok(bearer) => bearer,
+                // No refresh token means the 401 is the answer. Replacing
+                // it would hide the server's own reason, which is what a
+                // pasted bearer that the server rejected has to show.
+                Err(_) => return Err(e),
+            };
+            cfg.headers.insert("Authorization".into(), format!("Bearer {bearer}"));
+            let conn = Arc::new(Connection::dial(&cfg, self.events.clone(), next_generation()).await?);
+            conn.initialize(timeout).await?;
+            return self.store_conn(name, conn).await;
+        }
+        // Stored only after initialize. A connection whose first request
+        // failed has a worker that already exited, and storing it would
+        // make the next call reuse that instead of dialing again.
+        self.store_conn(name, conn).await
+    }
+
+    async fn store_conn(&self, name: &str, conn: Arc<Connection>) -> Result<Arc<Connection>> {
         let existing = {
             let mut slots = self.slots.write().await;
             let Some(slot) = slots.get_mut(name) else {
@@ -228,11 +276,97 @@ impl Pool {
             }
         };
         if let Some(existing) = existing {
-            // Lost the race. Drop the connection we just opened.
             conn.shutdown().await;
             return Ok(existing);
         }
         Ok(conn)
+    }
+
+    /// The bearer to dial with, when the stored one is inside its last
+    /// minute. `None` means dial with the header the config already has:
+    /// the token is not due, or this server has nothing to refresh with.
+    async fn fresh_bearer(&self, name: &str) -> Result<Option<String>> {
+        let grant = match Store::open(&self.store_path).and_then(|s| s.refresh_grant(name)) {
+            Ok(Some(grant)) if crate::auth::due(grant.expires_at, crate::store::unix_now()) => grant,
+            _ => return Ok(None),
+        };
+        self.refresh_grant(name, &grant).await.map(Some)
+    }
+
+    /// A 401 whose challenge says the token is no longer good. Anything
+    /// else, including a 401 that names a missing header, is not a reason
+    /// to spend the refresh token.
+    async fn refresh_after_rejection(&self, name: &str) -> Result<String> {
+        let grant = Store::open(&self.store_path)
+            .and_then(|s| s.refresh_grant(name))?
+            .ok_or_else(|| anyhow!("{name}: the token was rejected and there is no refresh token"))?;
+        let bearer = self.refresh_grant(name, &grant).await?;
+        self.drop_conn(name).await;
+        Ok(bearer)
+    }
+
+    async fn refresh_grant(&self, name: &str, grant: &crate::store::RefreshGrant) -> Result<String> {
+        let lock = {
+            let mut locks = self.refresh_locks.lock().await;
+            locks.entry(name.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        };
+        let _held = lock.lock().await;
+        // The wait may have been for a refresh that already finished.
+        // Posting the token we arrived with would spend one the other
+        // caller already rotated.
+        let current = Store::open(&self.store_path).and_then(|s| s.refresh_grant(name))?;
+        let Some(current) = current else {
+            return Err(anyhow!("{name}: the login was removed while refreshing"));
+        };
+        if current.refresh_token != grant.refresh_token {
+            let cfg = config::load(&config::config_path())?;
+            return Store::configured_bearer(&cfg, name)
+                .ok_or_else(|| anyhow!("{name}: refreshed, but no bearer was saved"));
+        }
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()
+            .context("refresh client")?;
+        match crate::auth::refresh(&http, &current).await {
+            Ok(fresh) => {
+                let store = Store::open(&self.store_path)?;
+                let tools = store.status(name)?.and_then(|s| s.tools).unwrap_or(0);
+                store.signed_in(
+                    &config::config_path(),
+                    name,
+                    &fresh.access_token,
+                    Some(&fresh.refresh_token),
+                    fresh.scope.as_deref().or(store.status(name)?.and_then(|s| s.scope).as_deref()),
+                    tools,
+                    fresh.expires_at,
+                    &current.token_endpoint,
+                    None,
+                )?;
+                Ok(fresh.access_token)
+            }
+            Err(e) => {
+                if let Ok(store) = Store::open(&self.store_path) {
+                    let _ = store.failed(name, &e.to_string());
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Drop the connection a rejected token was sent on, so the retry dials
+    /// again instead of reusing a worker that already exited.
+    async fn drop_conn(&self, name: &str) {
+        let conn = {
+            let mut slots = self.slots.write().await;
+            slots.get_mut(name).and_then(|slot| {
+                slot.listed = None;
+                slot.conn.take()
+            })
+        };
+        if let Some(conn) = conn {
+            conn.shutdown().await;
+        }
     }
 
     async fn tools_of(&self, name: &str) -> Result<ListedTools> {
@@ -248,7 +382,16 @@ impl Pool {
         }
         let conn = self.connect(name).await?;
         let timeout = *self.call_timeout.read().await;
-        let listed = conn.list_tools(timeout).await?;
+        let listed = match conn.list_tools(timeout).await {
+            Err(e) if stale_token(&e) => {
+                if self.refresh_after_rejection(name).await.is_err() {
+                    return Err(e);
+                }
+                let conn = self.connect(name).await?;
+                conn.list_tools(timeout).await?
+            }
+            other => other?,
+        };
         let mut slots = self.slots.write().await;
         if let Some(slot) = slots.get_mut(name) {
             slot.listed = Some(listed.clone());
@@ -304,9 +447,9 @@ impl Pool {
         .await
     }
 
-    async fn with_server<F, Fut, T>(&self, name: &str, f: F) -> Result<T>
+    async fn with_server<F, Fut, T>(&self, name: &str, mut f: F) -> Result<T>
     where
-        F: FnOnce(Arc<Connection>, Duration) -> Fut,
+        F: FnMut(Arc<Connection>, Duration) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
         {
@@ -319,7 +462,16 @@ impl Pool {
         let timeout = *self.call_timeout.read().await;
         let result = async {
             let conn = self.connect(name).await?;
-            f(conn, timeout).await
+            match f(conn, timeout).await {
+                Err(e) if stale_token(&e) => {
+                    if self.refresh_after_rejection(name).await.is_err() {
+                        return Err(e);
+                    }
+                    let conn = self.connect(name).await?;
+                    f(conn, timeout).await
+                }
+                other => other,
+            }
         }
         .await;
         {
@@ -408,6 +560,18 @@ fn same_backend(a: &ServerConfig, b: &ServerConfig) -> bool {
         && a.url == b.url
         && a.headers == b.headers
         && a.resolved_transport() == b.resolved_transport()
+}
+
+/// A 401 that is about the token, not about a missing header. The
+/// challenge Linear sends for an expired bearer carries `invalid_token`;
+/// a server that only says 401 is treated the same, because that is all
+/// some of them say.
+fn stale_token(err: &anyhow::Error) -> bool {
+    let text = err.to_string();
+    if !text.contains("HTTP 401") {
+        return false;
+    }
+    text.contains("invalid_token") || !text.contains('(')
 }
 
 fn expose(server: &str, listed: &ListedTools) -> Vec<ExposedTool> {

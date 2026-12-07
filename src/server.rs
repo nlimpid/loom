@@ -20,8 +20,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+use crate::auth::LoginFlow;
+use crate::login_page;
 use crate::pool::{self, Pool, SchemaNotice};
 use crate::protocol::{self, Message, RpcError};
+use crate::store::Store;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -36,14 +39,27 @@ pub struct Front {
     pool: Arc<Pool>,
     sessions: Mutex<HashMap<String, Session>>,
     next_session: AtomicU64,
+    /// The browser login. Absent when the database could not be opened, in
+    /// which case `/` says so and `/mcp` still serves.
+    login: Option<LoginFlow>,
+    store_path: std::path::PathBuf,
+    /// The address [`Front::serve`] bound, once it has. The login redirect
+    /// uses it so a callback reaches this process and not the port in the
+    /// saved config.
+    bound: tokio::sync::RwLock<Option<std::net::SocketAddr>>,
 }
 
 impl Front {
     pub fn new(pool: Arc<Pool>) -> Arc<Self> {
+        let store_path = crate::store::db_path();
+        let login = LoginFlow::new().ok();
         let front = Arc::new(Self {
             pool,
             sessions: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),
+            login,
+            store_path,
+            bound: tokio::sync::RwLock::new(None),
         });
         let fanout = front.clone();
         let mut bus = front.pool.subscribe();
@@ -88,6 +104,7 @@ impl Front {
 
     pub async fn serve(self: Arc<Self>, addr: &str) -> anyhow::Result<()> {
         let listener = TcpListener::bind(addr).await?;
+        *self.bound.write().await = Some(listener.local_addr()?);
         tracing::info!(%addr, "loom listening");
         loop {
             let (socket, peer) = listener.accept().await?;
@@ -123,7 +140,7 @@ impl Front {
             }
             let Some(header_end) = find_header_end(&buf) else { continue };
             let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-            let (method, path, headers) = parse_request(&head);
+            let (method, request_target, headers) = parse_request(&head);
             let len = content_length(&headers);
             let total = header_end + 4 + len;
             if buf.len() < total {
@@ -131,7 +148,7 @@ impl Front {
             }
             let body = buf[header_end + 4..total].to_vec();
             buf.drain(..total);
-            self.dispatch(&mut writer, &method, &path, &headers, &body).await?;
+            self.dispatch(&mut writer, &method, &request_target, &headers, &body).await?;
         }
         Ok(())
     }
@@ -140,13 +157,17 @@ impl Front {
         &self,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
         method: &str,
-        path: &str,
+        request_target: &str,
         headers: &HashMap<String, String>,
         body: &[u8],
     ) -> anyhow::Result<()> {
+        let path = request_target.split('?').next().unwrap_or("/");
         if path != "/mcp" && path != "/mcp/" {
             if path == "/health" {
                 return write_response(writer, 200, &[], b"ok").await;
+            }
+            if method == "GET" {
+                return self.login_page(writer, path, &query_of(request_target)).await;
             }
             return write_response(writer, 404, &[], b"loom serves MCP at /mcp\n").await;
         }
@@ -288,6 +309,132 @@ impl Front {
             other => Err(RpcError::method_not_found(other)),
         }
     }
+
+    /// `/` is the status, `/login/<name>` opens the consent page, and
+    /// `/callback` is where the authorization server sends the browser.
+    async fn login_page(
+        &self,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        path: &str,
+        query: &HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let html = self.login_html(path, query).await;
+        let bytes = html.into_bytes();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
+            bytes.len()
+        );
+        writer.write_all(head.as_bytes()).await?;
+        writer.write_all(&bytes).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    /// The origin a browser can come back to. A portal sets `PUBLIC_URL`,
+    /// and a callback has to use it: the loopback address the daemon bound
+    /// is not reachable from the browser that opened the page.
+    fn public_origin(&self) -> Option<String> {
+        let raw = std::env::var("PUBLIC_URL").ok()?;
+        let url = reqwest::Url::parse(raw.trim()).ok()?;
+        Some(format!("{}://{}", url.scheme(), url.authority()))
+    }
+
+    /// Where a browser comes back to. The saved config can name a port the
+    /// daemon was not started on (`serve --addr` overrides it), and a
+    /// redirect to that port never arrives.
+    async fn redirect_host(&self) -> String {
+        if let Some(addr) = self.bound.read().await.as_ref() {
+            let ip = match addr.ip() {
+                std::net::IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+                other => other.to_string(),
+            };
+            return format!("{ip}:{}", addr.port());
+        }
+        listen_host()
+    }
+
+    async fn login_html(&self, path: &str, query: &HashMap<String, String>) -> String {
+        let store = match Store::open(&self.store_path) {
+            Ok(store) => store,
+            Err(e) => return login_page::error_page(&format!("the login database could not be opened: {e}")),
+        };
+        if path == "/" {
+            return match store.statuses() {
+                Ok(servers) => login_page::status_page(&servers),
+                Err(e) => login_page::error_page(&e.to_string()),
+            };
+        }
+        if let Some(name) = path.strip_prefix("/login/") {
+            let flow = match &self.login {
+                Some(flow) => flow,
+                None => return login_page::error_page("login is not available"),
+            };
+            let redirect = match self.public_origin() {
+                Some(origin) => format!("{origin}/callback"),
+                None => format!("http://{}/callback", self.redirect_host().await),
+            };
+            return match flow.begin(&self.store_path, name, &redirect).await {
+                Ok(login) => login_page::consent_page(&login.url),
+                Err(e) => login_page::error_page(&e.to_string()),
+            };
+        }
+        if path == "/callback" {
+            let flow = match &self.login {
+                Some(flow) => flow,
+                None => return login_page::error_page("login is not available"),
+            };
+            let code = query.get("code").map(String::as_str).unwrap_or("");
+            let state = query.get("state").map(String::as_str).unwrap_or("");
+            let error = query.get("error").map(String::as_str);
+            return match flow.complete(&self.store_path, code, state, error).await {
+                Ok(name) => {
+                    let tools = store.status(&name).ok().flatten().and_then(|s| s.tools).unwrap_or(0);
+                    login_page::done_page(&name, tools)
+                }
+                Err(e) => login_page::error_page(&e.to_string()),
+            };
+        }
+        login_page::error_page("loom serves MCP at /mcp")
+    }
+}
+
+fn query_of(path_and_query: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(query) = path_and_query.split_once('?').map(|(_, q)| q) else {
+        return out;
+    };
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(decode(k), decode(v));
+    }
+    out
+}
+
+fn decode(s: &str) -> String {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(b'?'));
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The host a browser uses to come back. The daemon may be bound to
+/// `0.0.0.0`, which a redirect cannot target, so that becomes loopback.
+fn listen_host() -> String {
+    let cfg = crate::config::load(&crate::config::config_path()).unwrap_or_default();
+    let host = if cfg.host == "0.0.0.0" { "127.0.0.1" } else { &cfg.host };
+    format!("{host}:{}", cfg.port)
 }
 
 /// Speak MCP on stdin/stdout, one JSON object per line. Used by
@@ -355,7 +502,9 @@ fn parse_request(head: &str) -> (String, String, HashMap<String, String>) {
     let request = lines.next().unwrap_or("");
     let mut parts = request.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+    // The query stays. `/callback?code=` is how a login finishes, and the
+    // caller strips it when it only wants the path.
+    let path = parts.next().unwrap_or("/").to_string();
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {

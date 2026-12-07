@@ -1,11 +1,14 @@
 //! Library surface for the daemon and its tests. The binary in `main.rs`
 //! is the CLI; this is the engine.
 
+pub mod auth;
 pub mod backend;
 pub mod config;
+pub mod login_page;
 pub mod names;
 pub mod pool;
 pub mod protocol;
 pub mod server;
+pub mod store;
 
 pub use pool::{test_config, ExposedTool, Pool, SchemaNotice};

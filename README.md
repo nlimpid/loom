@@ -31,6 +31,8 @@ loom serve
 loom mcp          # the JSON entry an agent pastes into its config
 ```
 
+Adding an HTTP server prints the address of the sign-in page. A server that wants a browser login shows a button there; clicking it opens that server's consent page, and the redirect back writes the token into `loom.json` and into `loom.db` next to it. A running daemon notices the write and sends the token on the next call. `loom status` reads the same database, so the two agree.
+
 `loom mcp` prints:
 
 ```json
@@ -54,7 +56,7 @@ Servers live in `~/.config/loom/loom.json` (`$LOOM_HOME` or `$XDG_CONFIG_HOME/lo
 | `loom server remove <name>` | Remove one |
 | `loom server enable\|disable <name>` | Leave it configured but stop serving it |
 | `loom mcp [--format url]` | Print the entry, or just the URL |
-| `loom status` | Where it listens and which servers are on |
+| `loom status` | Where it listens, which servers are on, and whether each is signed in |
 | `loom reload` | Ask a running daemon to re-read `loom.json` |
 
 A stdio server is started on the first list or call and stopped after `idleSecs` (600) with nothing in flight. The tools it listed are kept, so a later list does not start it again; the next call does. A server that died is started again on that call.
@@ -73,7 +75,7 @@ A backend changes its tools in either of two ways, and both are forwarded:
 ## What it does not do
 
 - No resources or prompts. `resources/list` and `prompts/list` answer empty.
-- No OAuth flow. Loom does not open a browser, register a client, or refresh a token. An HTTP backend takes the headers you set with `--header`, and a stdio backend takes the environment you set with `--env`. A bearer token, an API key, and a custom scheme such as `Sentry-Bearer` are all just a header; the server decides which one it wants.
+- No login for a server that will not register an unknown client. GitHub's remote server is one of those: it needs a personal access token in `--header`. A server that does register one, as Linear does, is signed in from the page at `/`: the button opens that server's own consent page, and the callback writes the token. A refresh token from that login is exchanged when the access token is inside its last minute, and once after a 401, so the browser step is not repeated for every expiry. The page and `loom status` show when the access token expires.
 - HTTPS backends are spoken. `loom server add-url` takes an `https://` URL.
 - One set of servers for every client. Magpie's per-agent ticks and per-project sets are not here.
 

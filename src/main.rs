@@ -23,6 +23,7 @@ use clap::Parser;
 
 use crate::cli::{Cli, Command, ServerCmd};
 use loom::config::ServerConfig;
+use loom::store::Store;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -160,12 +161,21 @@ fn servers(cmd: ServerCmd) -> Result<()> {
                 headers: cli::parse_headers(&headers)?,
                 about,
             };
+            let added = server.name.clone();
+            let added_url = server.url.clone();
             cli::upsert(&mut cfg, server)?;
             cli::write_config(&cfg)?;
+            if let (Some(url), Ok(store)) = (added_url, Store::open_default()) {
+                let _ = store.added(&added, &url);
+            }
             println!("added. a running daemon reloads on its own.");
+            println!("sign in at http://{}/", listen_of(&cfg));
             Ok(())
         }
         ServerCmd::Remove { name } => {
+            if let Ok(store) = Store::open_default() {
+                let _ = store.remove(&name);
+            }
             cli::remove(&mut cfg, &name)?;
             cli::write_config(&cfg)?;
             println!("removed {name}");
@@ -188,15 +198,47 @@ fn servers(cmd: ServerCmd) -> Result<()> {
 
 fn status() -> Result<()> {
     let cfg = cli::read_config()?;
+    let auths = Store::open_default().and_then(|s| s.statuses()).unwrap_or_default();
     println!("config  {}", config::config_path().display());
     println!("listen  {}", cfg.listen_addr());
     println!("mcp     {}", cli::mcp_url(&cfg));
+    println!("sign in http://{}/", listen_of(&cfg));
     println!("servers {}", cfg.servers.len());
     for s in &cfg.servers {
         let state = if s.enabled { "on" } else { "off" };
-        println!("  {state}  {}", s.name);
+        let record = auths.iter().find(|a| a.name == s.name);
+        let auth = record.map(|a| a.auth.as_str()).unwrap_or("no login");
+        let expiry = record
+            .filter(|a| a.auth == "signed-in")
+            .map(|a| match a.expires_at {
+                Some(at) => format!("  expires {}", format_expiry(at)),
+                None => "  expiry not reported".into(),
+            })
+            .unwrap_or_default();
+        println!("  {state:<3}  {:<16} {auth}{expiry}", s.name);
     }
     Ok(())
+}
+
+fn format_expiry(at: i64) -> String {
+    let days = at.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    let sod = at.rem_euclid(86_400);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", sod / 3_600, (sod % 3_600) / 60)
+}
+
+fn listen_of(cfg: &config::Config) -> String {
+    let host = if cfg.host == "0.0.0.0" { "127.0.0.1" } else { &cfg.host };
+    format!("{host}:{}", cfg.port)
 }
 
 #[cfg(test)]

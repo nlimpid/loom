@@ -71,8 +71,8 @@ A backend changes its tools in either of two ways, and both are forwarded:
 ## What it does not do
 
 - No resources or prompts. `resources/list` and `prompts/list` answer empty.
-- No OAuth. An HTTP backend takes the headers you set with `--header`.
-- No HTTPS to a backend. Put TLS in front of loom, or point it at `http://`.
+- No OAuth flow. Loom does not open a browser, register a client, or refresh a token. An HTTP backend takes the headers you set with `--header`, and a stdio backend takes the environment you set with `--env`. A bearer token, an API key, and a custom scheme such as `Sentry-Bearer` are all just a header; the server decides which one it wants.
+- HTTPS backends are spoken. `loom server add-url` takes an `https://` URL.
 - One set of servers for every client. Magpie's per-agent ticks and per-project sets are not here.
 
 ## Layout
@@ -93,7 +93,18 @@ A backend changes its tools in either of two ways, and both are forwarded:
 cargo test
 ```
 
-`tests/schema_change.rs` starts a backend that grows a tool's `inputSchema` and sends `notifications/tools/list_changed`. The pool's notice carries the grown schema, and the next `tools/list` is that schema, not the one from before the call. `tests/http_roundtrip.rs` does `initialize`, `tools/list` and `tools/call` over HTTP.
+`tests/schema_change.rs` starts a backend that grows a tool's `inputSchema` and sends `notifications/tools/list_changed`. The pool's notice carries the grown schema, and the next `tools/list` is that schema, not the one from before the call. `tests/http_roundtrip.rs` does `initialize`, `tools/list` and `tools/call` over HTTP. Both of those backends are a Python script in the test, which is enough to pin the protocol but not a server anyone else runs.
+
+`tests/everything_server.rs` is the check against a server other people run: [`@modelcontextprotocol/server-everything`](https://github.com/modelcontextprotocol/servers/tree/main/src/everything), the reference server the MCP project publishes, at `2.4.1`. It needs no token. The test lists its tools as `everything__echo`, calls `echo`, and waits for the `notifications/tools/list_changed` that its `trigger-list-changed` tool sends. It is skipped unless the package is installed, so a checkout with no Node still passes `cargo test`:
+
+```sh
+npm install -g @modelcontextprotocol/server-everything@2.4.1
+cargo test --test everything_server
+```
+
+`LOOM_EVERYTHING` points at `dist/index.js` of a copy that is not on the global npm root.
+
+`tests/auth.rs` covers the ways a server that wants a token takes one. GitHub's remote server (`api.githubcopilot.com/mcp/`) and Linear's (`mcp.linear.app/mcp`) both want `Authorization: Bearer`, and each answers a missing token with a different 401 from a rejected one. Sentry's remote server takes an upstream token as `Authorization: Sentry-Bearer` and rejects a bad one inside `whoami`, after listing. DomainTools takes the key in `X-Api-Key` and names that header when it is wrong. A stdio server gets its token from the environment loom was configured with, which `tests/gated.mjs` checks by refusing any other value. These hit the public servers, so they need a network; none of them needs an account.
 
 ## License
 

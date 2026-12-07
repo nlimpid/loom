@@ -387,14 +387,10 @@ async fn http_post(
     session: &Mutex<Option<String>>,
     body: &[u8],
 ) -> Result<HttpReply> {
-    // Streamable HTTP is a small enough protocol that a short-lived TCP
-    // client keeps the dependency tree to serde + tokio. The URL is http
-    // or https; https goes through the `loom-http` helper only when the
-    // scheme needs TLS, otherwise we speak HTTP/1.1 ourselves.
+    // Plain HTTP is a short-lived TCP connection. HTTPS needs TLS, so that
+    // scheme goes through reqwest; the request is the same either way.
     if url.starts_with("https://") {
-        return Err(anyhow!(
-            "https backends need the `https` feature; use an http URL or put TLS in front of loom"
-        ));
+        return https_post(url, headers, session, body).await;
     }
     let parsed = parse_http_url(url)?;
     let mut stream = tokio::net::TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
@@ -412,18 +408,68 @@ async fn http_post(
     stream.write_all(req.as_bytes()).await?;
     stream.write_all(body).await?;
     let (status, resp_headers, resp_body) = read_http(&mut stream).await?;
+    finish_http(status, resp_headers, &resp_body, session).await
+}
+
+/// The same POST over TLS. The session id and the configured headers go on
+/// every request: a bearer token has to be on each call, not just the first.
+async fn https_post(
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    session: &Mutex<Option<String>>,
+    body: &[u8],
+) -> Result<HttpReply> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("https client")?;
+    let mut req = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(body.to_vec());
+    if let Some(sid) = session.lock().await.clone() {
+        req = req.header("mcp-session-id", sid);
+    }
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+    let status = resp.status().as_u16();
+    let mut resp_headers = HashMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(value) = v.to_str() {
+            resp_headers.insert(k.as_str().to_ascii_lowercase(), value.to_string());
+        }
+    }
+    let resp_body = resp.bytes().await.context("reading https body")?;
+    finish_http(status, resp_headers, &resp_body, session).await
+}
+
+/// A non-2xx is the server refusing the request, and a 401 names the header
+/// it wanted. A 2xx is one JSON body or an SSE stream of `data:` events.
+async fn finish_http(
+    status: u16,
+    resp_headers: HashMap<String, String>,
+    resp_body: &[u8],
+    session: &Mutex<Option<String>>,
+) -> Result<HttpReply> {
     if !(200..300).contains(&status) {
-        let text = String::from_utf8_lossy(&resp_body);
-        return Err(anyhow!("HTTP {status}: {text}"));
+        let text = String::from_utf8_lossy(resp_body);
+        let challenge = resp_headers.get("www-authenticate").map(String::as_str).unwrap_or("");
+        if challenge.is_empty() {
+            return Err(anyhow!("HTTP {status}: {text}"));
+        }
+        return Err(anyhow!("HTTP {status}: {text} ({challenge})"));
     }
     if let Some(sid) = resp_headers.get("mcp-session-id") {
         *session.lock().await = Some(sid.clone());
     }
-    let ctype = resp_headers.get("content-type").map(|s| s.as_str()).unwrap_or("");
+    let ctype = resp_headers.get("content-type").map(String::as_str).unwrap_or("");
     if ctype.contains("text/event-stream") {
-        Ok(HttpReply::Sse(parse_sse(&String::from_utf8_lossy(&resp_body))))
+        Ok(HttpReply::Sse(parse_sse(&String::from_utf8_lossy(resp_body))))
     } else {
-        Ok(HttpReply::Json(String::from_utf8_lossy(&resp_body).into_owned()))
+        Ok(HttpReply::Json(String::from_utf8_lossy(resp_body).into_owned()))
     }
 }
 

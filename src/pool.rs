@@ -261,18 +261,35 @@ impl Pool {
 
     /// Every enabled server's tools, as the client should see them.
     /// A server that cannot be reached is left out, not an error — the
-    /// same rule as magpie's hub.
+    /// same rule as magpie's hub. [`Self::list_failures`] keeps the reason,
+    /// because a 401 and a dead process look the same in this list.
     pub async fn list_all(&self) -> Vec<ExposedTool> {
+        self.list_report().await.0
+    }
+
+    /// Tools, and the servers that could not be listed, named with the
+    /// error the backend returned. A token-requiring server that got no
+    /// header, or the wrong one, is here rather than silently absent.
+    pub async fn list_report(&self) -> (Vec<ExposedTool>, Vec<(String, String)>) {
         let names = self.server_names().await;
         let mut out = Vec::new();
+        let mut failed = Vec::new();
         for name in names {
             match self.tools_of(&name).await {
                 Ok(listed) => out.extend(expose(&name, &listed)),
-                Err(e) => tracing::warn!(server = %name, "tools/list failed: {e}"),
+                Err(e) => {
+                    tracing::warn!(server = %name, "tools/list failed: {e}");
+                    failed.push((name, e.to_string()));
+                }
             }
         }
         disambiguate(&mut out);
-        out
+        (out, failed)
+    }
+
+    /// Servers whose list failed, as `(name, reason)`.
+    pub async fn list_failures(&self) -> Vec<(String, String)> {
+        self.list_report().await.1
     }
 
     pub async fn call(&self, router_name: &str, arguments: Value) -> Result<Value> {

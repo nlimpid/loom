@@ -40,6 +40,10 @@ for line in sys.stdin:
     elif method == "tools/call":
         if params.get("name") == "crash":
             os._exit(1)
+        if params.get("name") == "announce":
+            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            send({"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": "announced"}], "isError": False}})
+            continue
         args = params.get("arguments") or {}
         missing = [k for k in schema().get("required", []) if k not in args]
         if missing:
@@ -256,5 +260,29 @@ async fn a_rejected_call_carries_the_schema_change() {
     assert_eq!(note["listed"], true);
     assert!(note["changedAt"].is_u64(), "{note}");
     assert_eq!(fake.count("tools/call"), 1, "the call is not sent again");
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_announced_change_reaches_clients_once_whether_or_not_the_list_moved() {
+    let fake = Fake::new("announce");
+    let pool = loom::Pool::start(&fake.config(|_| {}), &fake.dir).await;
+    let mut bus = pool.subscribe();
+    pool.list_all().await;
+
+    // The server says its tools changed and they did not. The client still
+    // hears it: the notification is the server's word, not loom's finding.
+    pool.call("docs__announce", json!({})).await.unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv()).await.unwrap().unwrap();
+    assert_eq!(required_of(&notice.tools), json!(["q"]));
+
+    // They did change: one notice, not one from the re-list and another
+    // from the announcement.
+    fake.schema(&["q", "limit"]);
+    pool.call("docs__announce", json!({})).await.unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv()).await.unwrap().unwrap();
+    assert_eq!(required_of(&notice.tools), json!(["q", "limit"]));
+    let extra = tokio::time::timeout(Duration::from_millis(500), bus.recv()).await;
+    assert!(extra.is_err(), "a second notice for the same change: {extra:?}");
     pool.shutdown().await;
 }

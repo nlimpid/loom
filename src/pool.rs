@@ -264,29 +264,41 @@ impl Pool {
             }
             SchemaEvent::Changed { server, generation } => {
                 let now = Instant::now();
-                {
+                let before = {
                     let mut slots = self.slots.write().await;
                     let Some(slot) = slots.get_mut(&server) else { return };
                     if slot.conn.as_ref().map(|c| c.generation()) != Some(generation) {
                         return;
                     }
-                    if let Some(listed) = slot.listed.as_mut() {
+                    slot.listed.as_mut().map(|listed| {
                         listed.stale = Some(now);
-                    }
-                }
+                        listed.tools.fingerprint.clone()
+                    })
+                };
                 tracing::info!(%server, "backend reported tools/list_changed");
                 // Re-list so the notice carries the new schemas. A failure
                 // still notifies: clients list again, and a server that
                 // can't be reached is simply absent from that list.
                 let Some(pool) = self.me.upgrade() else { return };
                 tokio::spawn(async move {
-                    if let Err(e) = pool.relist_held(&server, Some(now)).await {
-                        tracing::warn!(%server, "re-list after list_changed failed: {e}");
-                        let _ = pool.schema_tx.send(SchemaNotice {
-                            server,
-                            fingerprint: String::new(),
-                            tools: Vec::new(),
-                        });
+                    match pool.relist_held(&server, Some(now)).await {
+                        // The server said its tools changed, so clients hear
+                        // it even when the list came back the same.
+                        // `store_listed` already told them when the
+                        // fingerprint moved.
+                        Ok(listed) => {
+                            if before.as_ref().map_or(true, |fp| *fp == listed.tools.fingerprint) {
+                                pool.broadcast_server(&server, &listed.tools);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(%server, "re-list after list_changed failed: {e}");
+                            let _ = pool.schema_tx.send(SchemaNotice {
+                                server,
+                                fingerprint: String::new(),
+                                tools: Vec::new(),
+                            });
+                        }
                     }
                 });
             }

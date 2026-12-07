@@ -31,7 +31,7 @@ loom serve
 loom mcp          # the JSON entry an agent pastes into its config
 ```
 
-Adding an HTTP server prints the address of the sign-in page. A server that wants a browser login shows a button there; clicking it opens that server's consent page, and the redirect back writes the token into `loom.json` and into `loom.db` next to it. A running daemon notices the write and sends the token on the next call. `loom status` reads the same database, so the two agree.
+Adding an HTTP server prints the address of the sign-in page, with the daemon's token on it. A server that wants a browser login shows a button there; clicking it opens that server's consent page, and the redirect back writes the token into `loom.json` and into `loom.db` next to it. A running daemon notices the write and sends the token on the next call. `loom status` reads the same database, so the two agree.
 
 `loom mcp` prints:
 
@@ -45,6 +45,10 @@ Adding an HTTP server prints the address of the sign-in page. A server that want
 
 `loom serve --stdio` speaks the same protocol on stdin and stdout, for an agent that only spawns a command. `loom serve --lan` listens on `0.0.0.0`.
 
+`/mcp` runs tools, so it only answers local programs. A request whose `Origin` is not loopback gets 403. So does one whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` on the daemon's port, which stops DNS rebinding. The origin in `PUBLIC_URL` passes both checks. A POST that is not `Content-Type: application/json` gets 415. On start the daemon creates `token` next to `loom.json` (32 random bytes as hex, mode 0600) and keeps it. With `--lan`, or any non-loopback listen address, the Host check is off and every `/mcp` request needs `Authorization: Bearer <token>`. `loom mcp --lan` prints the entry with that header. `/health` is not guarded.
+
+The sign-in pages (`/` and `/login/<name>`) start logins, so they answer this machine only: a request from another address gets 403, even with `--lan`. Otherwise someone on the network could sign a server in with their own account, and your agent would write into it. Behind a portal (`PUBLIC_URL` set) every request arrives from loopback, so the pages require the token instead and answer 401 without it. The address `loom server add-url` and `loom status` print carries it as `?token=`; the page moves it into a cookie and drops it from the address. `/callback` stays open, because it only finishes a login whose random state and PKCE verifier the daemon handed out.
+
 Servers live in `~/.config/loom/loom.json` (`$LOOM_HOME` or `$XDG_CONFIG_HOME/loom` override it). `loom server add` writes that file. A running daemon notices the write and reloads; a server whose command, args, env or URL changed is stopped and started again on the next call. `loom reload` rewrites the file in place, which is the same signal.
 
 | Command | What it does |
@@ -55,7 +59,7 @@ Servers live in `~/.config/loom/loom.json` (`$LOOM_HOME` or `$XDG_CONFIG_HOME/lo
 | `loom server list` | Show configured servers |
 | `loom server remove <name>` | Remove one |
 | `loom server enable\|disable <name>` | Leave it configured but stop serving it |
-| `loom mcp [--format url]` | Print the entry, or just the URL |
+| `loom mcp [--format url] [--lan]` | Print the entry, or just the URL. `--lan` adds the bearer header a `--lan` daemon requires |
 | `loom status` | Where it listens, which servers are on, and whether each is signed in |
 | `loom reload` | Ask a running daemon to re-read `loom.json` |
 

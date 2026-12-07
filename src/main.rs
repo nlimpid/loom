@@ -40,11 +40,18 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Command::Serve { addr, lan, stdio } => serve(addr, lan, stdio).await,
         Command::Server { cmd } => servers(cmd),
-        Command::Mcp { format } => {
+        Command::Mcp { format, lan } => {
             let cfg = cli::read_config()?;
+            // A daemon beyond loopback refuses `/mcp` without the token,
+            // so the entry has to carry it.
+            let token = if lan || !cli::is_loopback(&cfg.host) {
+                Some(config::load_or_create_token()?)
+            } else {
+                None
+            };
             match format.as_str() {
                 "url" => println!("{}", cli::mcp_url(&cfg)),
-                _ => println!("{}", cli::mcp_entry(&cfg)),
+                _ => println!("{}", cli::mcp_entry(&cfg, token.as_deref())),
             }
             Ok(())
         }
@@ -79,7 +86,13 @@ async fn serve(addr: Option<String>, lan: bool, stdio: bool) -> Result<()> {
     }
     let listen = cfg.listen_addr();
     eprintln!("loom serving {} server(s) at http://{listen}/mcp", cfg.enabled().count());
-    let front = server::Front::new(pool);
+    let token = config::load_or_create_token()?;
+    let front = if cli::is_loopback(&cfg.host) {
+        server::Front::local(pool, token)
+    } else {
+        eprintln!("listening beyond loopback: /mcp requires the token in {}", config::token_path().display());
+        server::Front::lan(pool, token)
+    };
     front.serve(&listen).await
 }
 
@@ -169,7 +182,7 @@ fn servers(cmd: ServerCmd) -> Result<()> {
                 let _ = store.added(&added, &url);
             }
             println!("added. a running daemon reloads on its own.");
-            println!("sign in at http://{}/", listen_of(&cfg));
+            println!("sign in at {}", sign_in_url(&cfg)?);
             Ok(())
         }
         ServerCmd::Remove { name } => {
@@ -202,7 +215,7 @@ fn status() -> Result<()> {
     println!("config  {}", config::config_path().display());
     println!("listen  {}", cfg.listen_addr());
     println!("mcp     {}", cli::mcp_url(&cfg));
-    println!("sign in http://{}/", listen_of(&cfg));
+    println!("sign in {}", sign_in_url(&cfg)?);
     println!("servers {}", cfg.servers.len());
     for s in &cfg.servers {
         let state = if s.enabled { "on" } else { "off" };
@@ -234,6 +247,13 @@ fn format_expiry(at: i64) -> String {
     let y = y + if m <= 2 { 1 } else { 0 };
     let sod = at.rem_euclid(86_400);
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", sod / 3_600, (sod % 3_600) / 60)
+}
+
+/// The sign-in page, with the token. Through `PUBLIC_URL` the page refuses
+/// a request without it; on this machine it is not needed but does no harm.
+fn sign_in_url(cfg: &config::Config) -> Result<String> {
+    let origin = server::public_origin().unwrap_or_else(|| format!("http://{}", listen_of(cfg)));
+    Ok(format!("{origin}/?token={}", config::load_or_create_token()?))
 }
 
 fn listen_of(cfg: &config::Config) -> String {

@@ -47,6 +47,9 @@ pub enum Command {
         /// `json` (default) or `url`.
         #[arg(long, default_value = "json")]
         format: String,
+        /// The daemon runs with `serve --lan`: include its bearer token.
+        #[arg(long)]
+        lan: bool,
     },
     /// Ask a running daemon for its status, or read loom.json.
     Status,
@@ -107,7 +110,7 @@ pub fn read_config() -> Result<Config> {
 pub fn write_config(cfg: &Config) -> Result<()> {
     config::save(&config::config_path(), cfg)?;
     // A running daemon watches the file. Touching it is the signal; the
-    // daemon also accepts `loom reload` over its control path.
+    // daemon has no control endpoint, and `loom reload` touches it too.
     Ok(())
 }
 
@@ -178,16 +181,20 @@ pub fn mcp_url(cfg: &Config) -> String {
     format!("http://{host}:{}/mcp", cfg.port)
 }
 
-pub fn mcp_entry(cfg: &Config) -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": {
-            "loom": {
-                "type": "http",
-                "url": mcp_url(cfg)
-            }
-        }
-    }))
-    .unwrap_or_default()
+pub fn mcp_entry(cfg: &Config, token: Option<&str>) -> String {
+    let mut entry = serde_json::json!({"type": "http", "url": mcp_url(cfg)});
+    if let Some(token) = token {
+        entry["headers"] = serde_json::json!({"Authorization": format!("Bearer {token}")});
+    }
+    serde_json::to_string_pretty(&serde_json::json!({"mcpServers": {"loom": entry}})).unwrap_or_default()
+}
+
+/// `127.0.0.1`, `localhost` or `::1`. Anything else, `0.0.0.0` included,
+/// is reachable from other machines and runs the daemon in LAN mode.
+pub fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
 pub fn touch_config() -> Result<()> {

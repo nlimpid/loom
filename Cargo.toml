@@ -30,6 +30,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rusqlite = { version = "0.31", features = ["bundled"] }
 sha2 = "0.10"
 base64 = "0.22"
+# The daemon token. Already in the tree through rustls; 0.2 builds on 1.80.
+getrandom = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

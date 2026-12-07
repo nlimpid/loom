@@ -28,6 +28,7 @@ use crate::store::Store;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
+const PAGE_COOKIE: &str = "loom_token";
 
 struct Session {
     /// Outbound notifications (schema changes) for this session.
@@ -47,10 +48,34 @@ pub struct Front {
     /// uses it so a callback reaches this process and not the port in the
     /// saved config.
     bound: tokio::sync::RwLock<Option<std::net::SocketAddr>>,
+    /// The daemon's token. The sign-in pages require it when `PUBLIC_URL`
+    /// is set; without it they refuse every request there.
+    token: Option<String>,
+    /// The daemon listens beyond loopback (`serve --lan`). `/mcp` then
+    /// requires `Authorization: Bearer <token>`, and the Host check is off
+    /// because LAN clients name the machine by its own address.
+    lan: bool,
 }
 
 impl Front {
+    /// A loopback daemon. `/mcp` is open to local clients, and [`guard`]
+    /// keeps browsers and rebound hostnames out.
     pub fn new(pool: Arc<Pool>) -> Arc<Self> {
+        Self::build(pool, None, false)
+    }
+
+    /// A loopback daemon that knows its token, so the sign-in pages can
+    /// be opened through `PUBLIC_URL` with it.
+    pub fn local(pool: Arc<Pool>, token: String) -> Arc<Self> {
+        Self::build(pool, Some(token), false)
+    }
+
+    /// A daemon reachable from the network: every `/mcp` request carries the token.
+    pub fn lan(pool: Arc<Pool>, token: String) -> Arc<Self> {
+        Self::build(pool, Some(token), true)
+    }
+
+    fn build(pool: Arc<Pool>, token: Option<String>, lan: bool) -> Arc<Self> {
         let store_path = crate::store::db_path();
         let login = LoginFlow::new().ok();
         let front = Arc::new(Self {
@@ -60,6 +85,8 @@ impl Front {
             login,
             store_path,
             bound: tokio::sync::RwLock::new(None),
+            token,
+            lan,
         });
         let fanout = front.clone();
         let mut bus = front.pool.subscribe();
@@ -124,6 +151,8 @@ impl Front {
     }
 
     async fn handle_conn(&self, mut socket: TcpStream) -> anyhow::Result<()> {
+        let local = socket.local_addr()?;
+        let peer = socket.peer_addr()?;
         let (mut reader, mut writer) = socket.split();
         let mut buf = Vec::new();
         let mut tmp = [0u8; 8192];
@@ -148,7 +177,7 @@ impl Front {
             }
             let body = buf[header_end + 4..total].to_vec();
             buf.drain(..total);
-            self.dispatch(&mut writer, &method, &request_target, &headers, &body).await?;
+            self.dispatch(&mut writer, local, peer.ip(), &method, &request_target, &headers, &body).await?;
         }
         Ok(())
     }
@@ -156,18 +185,51 @@ impl Front {
     async fn dispatch(
         &self,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        local: std::net::SocketAddr,
+        peer: std::net::IpAddr,
         method: &str,
         request_target: &str,
         headers: &HashMap<String, String>,
         body: &[u8],
     ) -> anyhow::Result<()> {
         let path = request_target.split('?').next().unwrap_or("/");
-        if path != "/mcp" && path != "/mcp/" {
+        if path == "/mcp" || path == "/mcp/" {
+            let public = public_origin();
+            let token = if self.lan { self.token.as_deref() } else { None };
+            if let Err(status) = guard(method, headers, local.port(), token, public.as_deref()) {
+                let extra: &[(&str, &str)] =
+                    if status == 401 { &[("www-authenticate", "Bearer")] } else { &[] };
+                return write_response(writer, status, extra, refusal(status).as_bytes()).await;
+            }
+        } else {
             if path == "/health" {
                 return write_response(writer, 200, &[], b"ok").await;
             }
             if method == "GET" {
-                return self.login_page(writer, path, &query_of(request_target)).await;
+                let query = query_of(request_target);
+                // `/callback` stays open: it only finishes a flow whose
+                // random state and PKCE verifier this daemon handed out.
+                if path != "/callback" {
+                    let public = public_origin();
+                    match page_guard(peer, headers, &query, self.token.as_deref(), public.as_deref()) {
+                        Err(status) => {
+                            return write_response(writer, status, &[], page_refusal(status).as_bytes()).await;
+                        }
+                        // The token came in the address. Keep it in a cookie
+                        // and send the browser to the same page without it,
+                        // so it is not left in history or in later links.
+                        Ok(true) => {
+                            let secure = if public.as_deref().is_some_and(|o| o.starts_with("https:")) { "; Secure" } else { "" };
+                            let cookie = format!(
+                                "{PAGE_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict{secure}",
+                                self.token.as_deref().unwrap_or("")
+                            );
+                            return write_response(writer, 303, &[("location", path), ("set-cookie", &cookie)], b"").await;
+                        }
+                        Ok(false) => {}
+                    }
+                }
+                return self.login_page(writer, path, &query).await;
             }
             return write_response(writer, 404, &[], b"loom serves MCP at /mcp\n").await;
         }
@@ -330,15 +392,6 @@ impl Front {
         Ok(())
     }
 
-    /// The origin a browser can come back to. A portal sets `PUBLIC_URL`,
-    /// and a callback has to use it: the loopback address the daemon bound
-    /// is not reachable from the browser that opened the page.
-    fn public_origin(&self) -> Option<String> {
-        let raw = std::env::var("PUBLIC_URL").ok()?;
-        let url = reqwest::Url::parse(raw.trim()).ok()?;
-        Some(format!("{}://{}", url.scheme(), url.authority()))
-    }
-
     /// Where a browser comes back to. The saved config can name a port the
     /// daemon was not started on (`serve --addr` overrides it), and a
     /// redirect to that port never arrives.
@@ -369,7 +422,7 @@ impl Front {
                 Some(flow) => flow,
                 None => return login_page::error_page("login is not available"),
             };
-            let redirect = match self.public_origin() {
+            let redirect = match public_origin() {
                 Some(origin) => format!("{origin}/callback"),
                 None => format!("http://{}/callback", self.redirect_host().await),
             };
@@ -427,6 +480,139 @@ fn decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Who may talk to `/mcp`. A `tools/call` can run anything a backend can,
+/// so a web page must not be able to send one:
+///
+/// - an `Origin` that is not loopback (or the `PUBLIC_URL` origin) is a
+///   browser on someone else's page: 403, as the MCP transport requires;
+/// - a `Host` that is not this port on loopback is a rebound DNS name: 403.
+///   Off with `--lan`, where clients use the machine's own address;
+/// - with `--lan`, a request without `Authorization: Bearer <token>`: 401;
+/// - a POST that is not `application/json` is a form or `text/plain` post,
+///   which a browser sends cross-site without asking: 415.
+fn guard(
+    method: &str,
+    headers: &HashMap<String, String>,
+    port: u16,
+    token: Option<&str>,
+    public_origin: Option<&str>,
+) -> Result<(), u16> {
+    if let Some(origin) = headers.get("origin") {
+        if !is_loopback_origin(origin) && Some(origin.as_str()) != public_origin {
+            return Err(403);
+        }
+    }
+    if token.is_none() {
+        if let Some(host) = headers.get("host") {
+            let host = host.to_ascii_lowercase();
+            let loopback = ["127.0.0.1", "localhost", "[::1]"]
+                .iter()
+                .any(|name| host == format!("{name}:{port}"));
+            let public = public_origin.and_then(|o| o.split_once("://")).map(|(_, authority)| authority);
+            if !loopback && Some(host.as_str()) != public {
+                return Err(403);
+            }
+        }
+    }
+    if let Some(token) = token {
+        let sent = headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !same_secret(sent.trim().as_bytes(), token.as_bytes()) {
+            return Err(401);
+        }
+    }
+    if method == "POST" {
+        let media = headers
+            .get("content-type")
+            .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if media != "application/json" {
+            return Err(415);
+        }
+    }
+    Ok(())
+}
+
+/// Who may open the sign-in pages (`/`, `/login/<name>`). Starting a
+/// login is not harmless: someone who can, consents with their own account
+/// and the daemon stores their token, so the user's agent writes into the
+/// wrong account.
+///
+/// - Without `PUBLIC_URL`, only a loopback peer: 403 otherwise.
+/// - With `PUBLIC_URL` the portal forwards from loopback, so the peer says
+///   nothing; the token is required, as `?token=` or the cookie that sets: 401.
+///
+/// `Ok(true)` means the token came in the query and should become a cookie.
+fn page_guard(
+    peer: std::net::IpAddr,
+    headers: &HashMap<String, String>,
+    query: &HashMap<String, String>,
+    token: Option<&str>,
+    public_origin: Option<&str>,
+) -> Result<bool, u16> {
+    if public_origin.is_none() {
+        let loopback = match peer {
+            std::net::IpAddr::V4(ip) => ip.is_loopback(),
+            std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(ip.is_loopback(), |v4| v4.is_loopback()),
+        };
+        return if loopback { Ok(false) } else { Err(403) };
+    }
+    let Some(token) = token else { return Err(401) };
+    if query.get("token").is_some_and(|t| same_secret(t.as_bytes(), token.as_bytes())) {
+        return Ok(true);
+    }
+    let cookie = headers
+        .get("cookie")
+        .into_iter()
+        .flat_map(|c| c.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix(PAGE_COOKIE)?.strip_prefix('='))
+        .any(|t| same_secret(t.as_bytes(), token.as_bytes()));
+    if cookie {
+        Ok(false)
+    } else {
+        Err(401)
+    }
+}
+
+fn page_refusal(status: u16) -> &'static str {
+    match status {
+        401 => "loom: open the address `loom server add-url` or `loom status` printed; it carries the token\n",
+        _ => "loom: the sign-in page answers this machine only\n",
+    }
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(origin) else { return false };
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+/// Compare without stopping at the first differing byte. The length is
+/// not secret: every token is 64 hex characters.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn refusal(status: u16) -> &'static str {
+    match status {
+        401 => "loom: this daemon listens beyond loopback; send Authorization: Bearer <token> (loom mcp --lan prints it)\n",
+        403 => "loom: /mcp answers local clients only; the Origin or Host header named another site\n",
+        415 => "loom: POST /mcp takes Content-Type: application/json\n",
+        _ => "loom: refused\n",
+    }
+}
+
+/// The origin a browser can come back to. A portal sets `PUBLIC_URL`,
+/// and a callback has to use it: the loopback address the daemon bound
+/// is not reachable from the browser that opened the page.
+pub fn public_origin() -> Option<String> {
+    let raw = std::env::var("PUBLIC_URL").ok()?;
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    Some(format!("{}://{}", url.scheme(), url.authority()))
 }
 
 /// The host a browser uses to come back. The daemon may be bound to
@@ -553,4 +739,24 @@ async fn write_response(
     writer.write_all(body).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_public_url_only_this_machine_opens_the_sign_in_page() {
+        let none = HashMap::new();
+        let allowed = |peer: &str| page_guard(peer.parse().unwrap(), &none, &none, Some("t"), None);
+        assert_eq!(allowed("127.0.0.1"), Ok(false));
+        assert_eq!(allowed("::1"), Ok(false));
+        // A daemon bound to `[::]` sees IPv4 loopback in this form.
+        assert_eq!(allowed("::ffff:127.0.0.1"), Ok(false));
+        assert_eq!(allowed("192.168.1.20"), Err(403));
+        assert_eq!(allowed("::ffff:192.168.1.20"), Err(403));
+        // The token does not open the page to the LAN.
+        let query = HashMap::from([("token".to_string(), "t".to_string())]);
+        assert_eq!(page_guard("192.168.1.20".parse().unwrap(), &none, &query, Some("t"), None), Err(403));
+    }
 }

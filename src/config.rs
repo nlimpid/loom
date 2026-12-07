@@ -192,6 +192,34 @@ pub fn config_path() -> PathBuf {
     state_dir().join(CONFIG_FILE)
 }
 
+pub fn token_path() -> PathBuf {
+    state_dir().join("token")
+}
+
+/// The daemon's bearer token: 32 random bytes as hex, in `state_dir()/token`,
+/// mode 0600. Created when missing and kept after that, so an entry printed
+/// by `loom mcp --lan` keeps working across restarts.
+pub fn load_or_create_token() -> Result<String> {
+    let path = token_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let token = text.trim();
+        if !token.is_empty() {
+            return Ok(token.to_string());
+        }
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for the token: {e}"))?;
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::create_dir_all(state_dir()).with_context(|| format!("creating {}", state_dir().display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path).with_context(|| format!("writing {}", path.display()))?;
+    std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes())?;
+    Ok(token)
+}
+
 pub fn load(path: &Path) -> Result<Config> {
     if !path.exists() {
         return Ok(Config::default());

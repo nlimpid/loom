@@ -51,6 +51,21 @@ pub enum Command {
         #[arg(long)]
         lan: bool,
     },
+    /// Call one tool: `loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]`.
+    ///
+    /// The daemon reads the flags against the tool's schema as it is now;
+    /// `loom call <server> <tool> --help` prints that schema. loom's own
+    /// options go before the server name. Exit codes: 0 done, 1 the tool
+    /// reported an error, 2 refused (unknown tool or flag, a missing or bad
+    /// value), 3 the daemon or the backend was unreachable.
+    #[command(disable_help_flag = true)]
+    Call {
+        /// The words are read by `loom call` itself, not by clap: after the
+        /// tool name, `--json`, `--output` and `--help` belong to the tool
+        /// whenever its schema has a property of that name.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+        words: Vec<String>,
+    },
     /// Ask a running daemon for its status, or read loom.json.
     Status,
     /// Tell a running daemon to reload loom.json.
@@ -195,6 +210,58 @@ pub fn is_loopback(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+/// `loom call`'s words: loom's options, then server and tool, then the
+/// tool's own flags, which go to the daemon untouched.
+#[derive(Debug, Default, PartialEq)]
+pub struct CallWords {
+    pub json: Option<String>,
+    pub output: Option<String>,
+    pub help: bool,
+    pub server: String,
+    pub tool: String,
+    pub argv: Vec<String>,
+}
+
+pub fn split_call(words: &[String]) -> Result<CallWords> {
+    let usage = "usage: loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]";
+    let mut out = CallWords::default();
+    let mut rest = words.iter();
+    let server = loop {
+        let Some(word) = rest.next() else {
+            if out.help {
+                return Ok(out);
+            }
+            anyhow::bail!("{usage}");
+        };
+        let (name, inline) = match word.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (word.as_str(), None),
+        };
+        match name {
+            "--help" | "-h" => out.help = true,
+            "--json" | "--output" => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => rest.next().cloned().ok_or_else(|| anyhow!("{name} needs a value"))?,
+                };
+                if name == "--json" {
+                    out.json = Some(value);
+                } else if value == "text" || value == "json" {
+                    out.output = Some(value);
+                } else {
+                    anyhow::bail!("--output is text or json, not {value}");
+                }
+            }
+            _ if word.starts_with('-') => anyhow::bail!("unknown option {word}; {usage}"),
+            _ => break word.clone(),
+        }
+    };
+    out.server = server;
+    out.tool = rest.next().cloned().ok_or_else(|| anyhow!("{usage}"))?;
+    out.argv = rest.cloned().collect();
+    Ok(out)
 }
 
 pub fn touch_config() -> Result<()> {

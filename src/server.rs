@@ -193,6 +193,20 @@ impl Front {
         body: &[u8],
     ) -> anyhow::Result<()> {
         let path = request_target.split('?').next().unwrap_or("/");
+        if path == "/api/call" {
+            // Always the token, loopback or not: a page in a browser can
+            // reach 127.0.0.1, and this route runs tools.
+            let sent = headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).map(str::trim);
+            let (status, payload) = if method != "POST" {
+                (405, json!({"error": "POST /api/call"}))
+            } else if !matches!((sent, self.token.as_deref()), (Some(sent), Some(token)) if same_secret(sent.as_bytes(), token.as_bytes())) {
+                (401, json!({"error": format!("missing or wrong token; the daemon's token is in {}", crate::config::token_path().display())}))
+            } else {
+                crate::control::call(&self.pool, body).await
+            };
+            let body = serde_json::to_vec(&payload)?;
+            return write_response(writer, status, &[("content-type", "application/json")], &body).await;
+        }
         if path == "/mcp" || path == "/mcp/" {
             let public = public_origin();
             let token = if self.lan { self.token.as_deref() } else { None };

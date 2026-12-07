@@ -82,6 +82,19 @@ When a backend rejects a call (JSON-RPC `-32602` or `-32601`, or a result with `
 
 `tools/call` of an unknown name comes back as an MCP tool error, not a transport error, naming the tool. A backend that cannot be reached is left out of `tools/list`, not failed as a whole. Servers are listed at the same time, so one slow server does not hold the others.
 
+### From the command line
+
+`loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]` is one `POST /api/call` to the running daemon. The daemon reads the flags against that server's schema as it is now, so the flags a tool takes are the ones it lists today. Only the named server is started or listed. `loom call <server> <tool> --help` prints the schema as flags.
+
+- Names are matched in kebab case: `create_issue`, `create-issue` and `createIssue` are one name, and an exact match wins. Two listed names that fold together are refused as ambiguous, naming both.
+- A boolean flag is `--x` or `--x=false`, and `--no-x` when the schema has no `no-x`. A string takes the next word as typed, even `-5` or `0123`. An integer keeps every digit. Repeating an array flag appends. Anything else is read as JSON, or sent as a string.
+- `--json` is the base the flags are laid over. After the tool name, `--json`, `--output` and `--help` are loom's only when the schema has no property of that name.
+- A call is made against the cached list. A refusal (unknown tool, unknown flag, missing or bad value) is made only after listing that server again, so a flag the backend added without saying so is accepted. An unknown flag is refused only when the schema closes its properties; with `additionalProperties: true` or a top-level `anyOf`, `oneOf`, `allOf` or `$ref`, it is sent and the backend decides.
+- A tool call is never resent.
+- `--output text` prints each text item, a one-line note for any other item, and `structuredContent` when there is no text. A tool error goes to stderr. `--output json` prints the raw result.
+- Exit codes: 0 done, 1 the tool reported an error, 2 refused, 3 the daemon or the backend could not be reached.
+- The route needs `Authorization: Bearer` with the token the daemon writes to `token` in the state directory (mode 0600). `loom call` reads it from there.
+
 ## What it does not do
 
 - No resources or prompts. `resources/list` and `prompts/list` answer empty.
@@ -99,6 +112,8 @@ When a backend rejects a call (JSON-RPC `-32602` or `-32601`, or a result with `
 | `src/schema_diff.rs` | What changed between two `inputSchema`s, and the wording for an argument a tool does not take |
 | `src/names.rs` | `<server>__<tool>`, the same rule magpie's hub uses |
 | `src/protocol.rs` | JSON-RPC and the MCP messages loom speaks |
+| `src/commands.rs` | Flags bound to a live schema, and help from it |
+| `src/control.rs` | `POST /api/call`, the route `loom call` uses |
 | `src/config.rs` | `loom.json` |
 | `src/cli.rs`, `src/main.rs` | The command |
 

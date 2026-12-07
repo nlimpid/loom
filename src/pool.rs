@@ -727,6 +727,31 @@ impl Pool {
         Ok(with_schema_note(outcome, note))
     }
 
+    /// One server's tools, for `POST /api/call`, which needs every tool of
+    /// the server to match a typed name and to say what is served. Lists
+    /// only `server`. `relist` asks the backend again even when the cache
+    /// is trusted: a refusal is made against a list fetched for it.
+    pub async fn server_tools(&self, server: &str, relist: bool) -> Result<Vec<ExposedTool>> {
+        let listed = if relist {
+            self.relist_held(server, Some(Instant::now())).await?.tools
+        } else {
+            self.tools_of(server, Need::Call).await?
+        };
+        Ok(expose(server, &listed))
+    }
+
+    /// Call `tool` on `server`, by its backend name. No router-name lookup,
+    /// so a server named `a__b` is never confused with `a`. An `Err` is a
+    /// transport failure; a tool that failed is an `Ok` with `isError`,
+    /// carrying `_meta["loom/schema"]` when the schema moved. Never resent.
+    pub async fn call_on(&self, server: &str, tool: &str, arguments: Value) -> Result<Value> {
+        self.with_server(server, |_, timeout| {
+            let arguments = arguments.clone();
+            async move { self.call_checked(server, tool, arguments, timeout).await }
+        })
+        .await
+    }
+
     async fn with_server<F, Fut, T>(&self, name: &str, mut f: F) -> Result<T>
     where
         F: FnMut(Arc<Connection>, Duration) -> Fut,

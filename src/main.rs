@@ -55,6 +55,20 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Call { words } => {
+            let words = match cli::split_call(&words) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("loom: {e}");
+                    std::process::exit(2);
+                }
+            };
+            if words.help && words.server.is_empty() {
+                println!("{}", CALL_HELP);
+                return Ok(());
+            }
+            std::process::exit(call(words))
+        }
         Command::Status => status(),
         Command::Reload => {
             cli::touch_config()?;
@@ -209,6 +223,192 @@ fn servers(cmd: ServerCmd) -> Result<()> {
     }
 }
 
+/// One POST to the daemon, print, and the exit code: 0 done, 1 the tool
+/// reported an error, 2 refused, 3 the daemon or the backend unreachable.
+const CALL_HELP: &str = "\
+usage: loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]
+
+  --json      base arguments under the flags: a JSON object, @file, or - for stdin
+  --output    text (default) prints the result's text; json prints the raw result
+
+`loom call <server> <tool> --help` prints that tool's flags, from its schema now.
+exit codes: 0 done, 1 the tool reported an error, 2 refused, 3 daemon or backend unreachable";
+
+fn call(words: cli::CallWords) -> i32 {
+    let cli::CallWords { json, output, help, server, tool, mut argv } = words;
+    if help {
+        // `--help` before the server name is loom's; send it as the tool's.
+        argv.push("--help".into());
+    }
+    let base = match json.as_deref().map(read_json_arg).transpose() {
+        Ok(base) => base,
+        Err(e) => {
+            eprintln!("loom: --json: {e}");
+            return 2;
+        }
+    };
+    let cfg = cli::read_config().unwrap_or_default();
+    let token = match std::fs::read_to_string(config::token_path()) {
+        Ok(t) => t.trim().to_string(),
+        Err(_) => {
+            eprintln!("loom: no token at {}; is the daemon running? start it with `loom serve`", config::token_path().display());
+            return 3;
+        }
+    };
+    let mut body = serde_json::json!({"server": server, "tool": tool, "argv": argv});
+    if let Some(base) = base {
+        body["json"] = base;
+    }
+    // The daemon waits up to callSecs for the backend, then answers. The
+    // margin covers starting and listing the server first.
+    let timeout = Duration::from_secs(cfg.call_secs.max(1) + 15);
+    let (status, reply) = match post_json(&listen_of(&cfg), "/api/call", &token, &body, timeout) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("loom: the daemon at {} did not answer: {e}", listen_of(&cfg));
+            return 3;
+        }
+    };
+    let error = reply.get("error").and_then(|e| e.as_str()).unwrap_or("the daemon refused the call");
+    match status {
+        200 => {}
+        401 => {
+            eprintln!("loom: {error}");
+            return 3;
+        }
+        502 => {
+            eprintln!("loom: {error}");
+            return 3;
+        }
+        _ => {
+            eprintln!("loom: {error}");
+            if let Some(serving) = reply.get("serving").and_then(|s| s.as_array()).filter(|s| !s.is_empty()) {
+                let names: Vec<&str> = serving.iter().filter_map(|s| s.as_str()).collect();
+                eprintln!("serving: {}", names.join(", "));
+            }
+            return 2;
+        }
+    }
+    if let Some(help) = reply.get("help").and_then(|h| h.as_str()) {
+        println!("{help}");
+        return 0;
+    }
+    let result = reply.get("result").cloned().unwrap_or(serde_json::Value::Null);
+    let failed = result.get("isError").and_then(|e| e.as_bool()).unwrap_or(false);
+    let output = reply.get("output").and_then(|o| o.as_str()).map(str::to_string).or(output);
+    if output.as_deref() == Some("json") {
+        println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+    } else {
+        let text = result_text(&result);
+        if failed {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
+        }
+    }
+    i32::from(failed)
+}
+
+/// `--json`: an object inline, `@file`, or `-` for stdin.
+fn read_json_arg(arg: &str) -> Result<serde_json::Value> {
+    let text = match arg {
+        "-" => std::io::read_to_string(std::io::stdin())?,
+        _ if arg.starts_with('@') => std::fs::read_to_string(&arg[1..])?,
+        _ => arg.to_string(),
+    };
+    let value: serde_json::Value = serde_json::from_str(&text)?;
+    anyhow::ensure!(value.is_object(), "expected a JSON object");
+    Ok(value)
+}
+
+/// Every text item, in order. A non-text item is one line saying what it
+/// was. `structuredContent` is printed when there is no text.
+fn result_text(result: &serde_json::Value) -> String {
+    let mut lines = Vec::new();
+    let mut any_text = false;
+    for item in result.get("content").and_then(|c| c.as_array()).into_iter().flatten() {
+        match item.get("type").and_then(|t| t.as_str()) {
+            Some("text") => {
+                any_text = true;
+                lines.push(item.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string());
+            }
+            kind => {
+                let kind = kind.unwrap_or("unknown");
+                let detail = item
+                    .get("mimeType")
+                    .or_else(|| item.get("uri"))
+                    .or_else(|| item.get("resource").and_then(|r| r.get("uri")))
+                    .and_then(|m| m.as_str())
+                    .map(|m| format!(" {m}"))
+                    .unwrap_or_default();
+                lines.push(format!("[{kind}{detail}; --output json shows it]"));
+            }
+        }
+    }
+    if !any_text {
+        if let Some(structured) = result.get("structuredContent") {
+            lines.push(serde_json::to_string_pretty(structured).unwrap_or_default());
+        }
+    }
+    lines.join("\n")
+}
+
+/// A plain HTTP/1.1 POST to the daemon. Returns the status and the JSON
+/// body. An `Err` means the daemon could not be reached or did not answer.
+fn post_json(
+    addr: &str,
+    path: &str,
+    token: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> Result<(u16, serde_json::Value)> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(timeout))?;
+    let bytes = serde_json::to_vec(body)?;
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&bytes)?;
+    // Read until Content-Length bytes have arrived: the daemon keeps the
+    // connection open.
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut total = None;
+    loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if total.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let len = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                total = Some(pos + 4 + len);
+            }
+        }
+        if total.is_some_and(|t| buf.len() >= t) {
+            break;
+        }
+    }
+    let pos = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("truncated response"))?;
+    let head = String::from_utf8_lossy(&buf[..pos]);
+    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let value = serde_json::from_slice(&buf[pos + 4..]).unwrap_or(serde_json::Value::Null);
+    Ok((status, value))
+}
+
 fn status() -> Result<()> {
     let cfg = cli::read_config()?;
     let auths = Store::open_default().and_then(|s| s.statuses()).unwrap_or_default();
@@ -265,6 +465,20 @@ fn listen_of(cfg: &config::Config) -> String {
 mod tests {
     use super::*;
     use loom::config::Config;
+
+    #[test]
+    fn loom_options_after_the_tool_name_belong_to_the_tool() {
+        let words: Vec<String> = ["--output", "json", "--json=@a.json", "gh", "issue", "--json", "{}", "--help"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let split = cli::split_call(&words).unwrap();
+        assert_eq!(split.output.as_deref(), Some("json"));
+        assert_eq!(split.json.as_deref(), Some("@a.json"));
+        assert!(!split.help);
+        assert_eq!((split.server.as_str(), split.tool.as_str()), ("gh", "issue"));
+        assert_eq!(split.argv, ["--json", "{}", "--help"]);
+    }
 
     #[test]
     fn config_round_trips_a_server() {

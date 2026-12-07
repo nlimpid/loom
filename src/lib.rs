@@ -3,7 +3,9 @@
 
 pub mod auth;
 pub mod backend;
+pub mod commands;
 pub mod config;
+pub mod control;
 pub mod login_page;
 pub mod names;
 pub mod pool;

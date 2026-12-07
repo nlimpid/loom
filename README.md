@@ -63,6 +63,8 @@ Servers live in `~/.config/loom/loom.json` (`$LOOM_HOME` or `$XDG_CONFIG_HOME/lo
 | `loom status` | Where it listens, which servers are on, and whether each is signed in |
 | `loom reload` | Ask a running daemon to re-read `loom.json` |
 
+An HTTP server's URL can be `http://` or `https://`; both go through reqwest on rustls, so no system OpenSSL is needed, and `--header` values are sent on every request. That holds for `--transport sse` too.
+
 A stdio server is started on the first list or call and stopped after `idleSecs` (600) with nothing in flight. The tools it listed are kept, so a later list does not start it again; the next call does. A server whose process exits is dropped at once and started again on the next call, which lists it first. A server whose list failed is left out of `tools/list` for `retrySecs` (15) instead of being dialed for every list; a call still tries it.
 
 ## Dynamic schemas
@@ -71,7 +73,7 @@ A stdio server is started on the first list or call and stopped after `idleSecs`
 
 A backend changes its tools in either of two ways, and both are forwarded:
 
-- It sends `notifications/tools/list_changed`. Loom marks that server's cached list stale, asks again, and sends the same notification to every client that has initialized. Lists and calls that arrive meanwhile wait for that answer. A client holding the SSE stream (`GET /mcp`) receives it as an event. A client that only POSTs learns on its next `tools/list`.
+- It sends `notifications/tools/list_changed`. A stdio server writes it on stdout. A Streamable HTTP server can put it in a POST reply or on its own event stream: after `initialize` loom holds a `GET` on the server's URL open for that stream, reopens it when the server closes it, and stops asking if the server answers 405. An SSE server sends it on the stream loom already reads; when that stream ends, the connection is dropped like a stdio server whose process exited. Loom marks that server's cached list stale, asks again, and sends the same notification to every client that has initialized. Lists and calls that arrive meanwhile wait for that answer. A client holding the SSE stream (`GET /mcp`) receives it as an event. A client that only POSTs learns on its next `tools/list`.
 - It says nothing, but the next `tools/list` differs. Loom finds out because it asks again: a call made against a list older than `revalidateSecs` (30) is answered from that list and re-lists behind it, and the first call after a server restarts lists the new process before the call reaches it. A list that differs replaces the cache, the old one is kept as the previous list, and every client is told, the same as for the notification. A call to a tool that was not in the client's last list still resolves: `<server>__<tool>` is enough, so a tool that appeared in the change can be called before the client has listed again.
 
 Re-listing is driven by calls, never by a timer, so a stopped server is not woken to be polled. A `tools/list` from a client answers from the cache whenever there is one. Two callers that need the same re-list share it.
@@ -102,7 +104,6 @@ Each server's last list, and the previous list with when it changed, is saved to
 
 - No resources or prompts. `resources/list` and `prompts/list` answer empty.
 - No login for a server that will not register an unknown client. GitHub's remote server is one of those: it needs a personal access token in `--header`. A server that does register one, as Linear does, is signed in from the page at `/`: the button opens that server's own consent page, and the callback writes the token. A refresh token from that login is exchanged when the access token is inside its last minute, and once after a 401, so the browser step is not repeated for every expiry. The page and `loom status` show when the access token expires.
-- HTTPS backends are spoken. `loom server add-url` takes an `https://` URL.
 - One set of servers for every client. Magpie's per-agent ticks and per-project sets are not here.
 
 ## Layout
@@ -127,7 +128,7 @@ Each server's last list, and the previous list with when it changed, is saved to
 cargo test
 ```
 
-`tests/schema_change.rs` starts a backend that grows a tool's `inputSchema` and sends `notifications/tools/list_changed`. The pool's notice carries the grown schema, and the next `tools/list` is that schema, not the one from before the call. `tests/freshness.rs` covers when the cache is trusted: a silent change is found after `revalidateSecs`, a list does not start a stopped server, a crashed backend is started and listed again on the next call, a failing server is not dialed again within `retrySecs`, concurrent calls share one re-list, and a rejected call carries the schema change. `tests/http_roundtrip.rs` does `initialize`, `tools/list` and `tools/call` over HTTP. Those backends are each a Python script in the test, which is enough to pin the protocol but not a server anyone else runs.
+`tests/schema_change.rs` starts a backend that grows a tool's `inputSchema` and sends `notifications/tools/list_changed`. The pool's notice carries the grown schema, and the next `tools/list` is that schema, not the one from before the call. The same file runs a Streamable HTTP backend that sends the notification only on its `GET` stream, never in a POST reply, so it reaches the pool only through the stream loom holds open. `tests/freshness.rs` covers when the cache is trusted: a silent change is found after `revalidateSecs`, a list does not start a stopped server, a crashed backend is started and listed again on the next call, a failing server is not dialed again within `retrySecs`, concurrent calls share one re-list, and a rejected call carries the schema change. `tests/http_roundtrip.rs` does `initialize`, `tools/list` and `tools/call` over HTTP. Those backends are each a Python script in the test, which is enough to pin the protocol but not a server anyone else runs.
 
 `tests/everything_server.rs` is the check against a server other people run: [`@modelcontextprotocol/server-everything`](https://github.com/modelcontextprotocol/servers/tree/main/src/everything), the reference server the MCP project publishes, at `2.4.1`. It needs no token. The test lists its tools as `everything__echo`, calls `echo`, and waits for the `notifications/tools/list_changed` that its `trigger-list-changed` tool sends. It is skipped unless the package is installed, so a checkout with no Node still passes `cargo test`:
 

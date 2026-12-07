@@ -3,15 +3,19 @@
 //! Stdio is a child process speaking newline-delimited JSON-RPC, the same
 //! shape magpie's hub uses (`dialStdio` in `internal/library/mcp_hub.go`).
 //! HTTP is Streamable HTTP: POST a JSON-RPC message, read either a single
-//! JSON body or an SSE stream of `data:` events. SSE is the older
-//! transport: GET the event stream, POST each request to the endpoint the
-//! server names.
+//! JSON body or an SSE stream of `data:` events. After `initialize`, a GET
+//! on the same URL holds the server's own event stream open, so a
+//! `notifications/tools/list_changed` sent outside any request arrives.
+//! SSE is the older transport: GET the event stream, POST each request to
+//! the endpoint the server names, and read the answers from the stream.
+//! Both go through reqwest on rustls, so `http://` and `https://` are the
+//! same code.
 //!
 //! A `notifications/tools/list_changed` from the server, or a `tools/list`
 //! whose fingerprint differs from the one we cached, is reported upward so
 //! every connected client can be told.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,7 +25,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
 use crate::config::{ServerConfig, Transport};
 use crate::protocol::{Message, Tool, ToolList};
@@ -73,10 +77,29 @@ struct ConnInner {
     send: mpsc::Sender<Vec<u8>>,
     pending: Mutex<HashMap<String, Pending>>,
     child: Mutex<Option<Child>>,
-    /// Set when the stdio process exits, before its pending requests are
-    /// failed, so a request sent after that fails at once instead of
-    /// waiting out its timeout.
+    /// Set once `initialize` has been answered. The standing GET waits for
+    /// it, so it carries the session id the server handed out.
+    ready: Notify,
+    /// True once the connection is shut down or dropped. Stream readers
+    /// hold `ConnInner` too, so this, not the last `Arc`, is what stops them.
+    stop: watch::Sender<bool>,
+    /// Set when the stdio process exits or the SSE stream ends, before the
+    /// pending requests are failed, so a request sent after that fails at
+    /// once instead of waiting out its timeout.
     closed: AtomicBool,
+}
+
+impl ConnInner {
+    fn new(send: mpsc::Sender<Vec<u8>>, child: Option<Child>) -> Arc<Self> {
+        Arc::new(Self {
+            send,
+            pending: Mutex::new(HashMap::new()),
+            child: Mutex::new(child),
+            ready: Notify::new(),
+            stop: watch::channel(false).0,
+            closed: AtomicBool::new(false),
+        })
+    }
 }
 
 /// A live session with one backend. `generation` tells a connection apart
@@ -171,6 +194,7 @@ impl Connection {
             .await?;
         // Best-effort. A server that doesn't want the notification still works.
         let _ = self.notify("notifications/initialized", Some(json!({}))).await;
+        self.inner.ready.notify_one();
         Ok(result)
     }
 
@@ -201,10 +225,17 @@ impl Connection {
     }
 
     pub async fn shutdown(&self) {
+        self.inner.stop.send_replace(true);
         if let Some(mut child) = self.inner.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.inner.stop.send_replace(true);
     }
 }
 
@@ -239,12 +270,7 @@ async fn dial_stdio(
     let stderr = child.stderr.take();
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-    let inner = Arc::new(ConnInner {
-        send: tx,
-        pending: Mutex::new(HashMap::new()),
-        child: Mutex::new(Some(child)),
-        closed: AtomicBool::new(false),
-    });
+    let inner = ConnInner::new(tx, Some(child));
     let conn = Connection {
         server: cfg.name.clone(),
         inner: inner.clone(),
@@ -359,21 +385,53 @@ async fn fail_pending(inner: &ConnInner, err: anyhow::Error) {
     }
 }
 
+/// One client per connection, so its POSTs reuse a kept-alive connection
+/// and, for `https://`, a TLS session already negotiated. No overall
+/// timeout: the standing GET is meant to stay open, and every request
+/// already runs under the caller's deadline.
+fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .context("http client")
+}
+
 async fn dial_http(
     cfg: &ServerConfig,
     changed: mpsc::Sender<SchemaEvent>,
     generation: u64,
 ) -> Result<Connection> {
     let url = cfg.url.clone().context("http server has no url")?;
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-    let inner = Arc::new(ConnInner {
-        send: tx,
-        pending: Mutex::new(HashMap::new()),
-        child: Mutex::new(None),
-        closed: AtomicBool::new(false),
-    });
+    let client = http_client()?;
     let session = Arc::new(Mutex::new(None::<String>));
-    let endpoint = url.clone();
+    let conn = post_worker(cfg, &url, client.clone(), session.clone(), changed.clone(), generation);
+    tokio::spawn(standing_get(
+        cfg.name.clone(),
+        client,
+        url,
+        cfg.headers.clone(),
+        session,
+        conn.inner.clone(),
+        changed,
+        generation,
+    ));
+    Ok(conn)
+}
+
+/// Every message the connection sends is one POST to `endpoint`. What the
+/// reply carries, an answer or a notification, is handled as it arrives.
+fn post_worker(
+    cfg: &ServerConfig,
+    endpoint: &str,
+    client: reqwest::Client,
+    session: Arc<Mutex<Option<String>>>,
+    changed: mpsc::Sender<SchemaEvent>,
+    generation: u64,
+) -> Connection {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    let inner = ConnInner::new(tx, None);
+    let endpoint = endpoint.to_string();
     let headers = cfg.headers.clone();
     let name = cfg.name.clone();
     let reader_inner = inner.clone();
@@ -381,7 +439,7 @@ async fn dial_http(
 
     tokio::spawn(async move {
         while let Some(bytes) = rx.recv().await {
-            match http_post(&endpoint, &headers, &session, &bytes).await {
+            match http_post(&client, &endpoint, &headers, &session, &bytes).await {
                 Ok(HttpReply::Json(text)) => {
                     if let Ok(msg) = serde_json::from_str::<Message>(&text) {
                         handle_incoming(&name, msg, &reader_inner, &reader_changed, generation).await;
@@ -412,11 +470,11 @@ async fn dial_http(
         }
     });
 
-    Ok(Connection {
+    Connection {
         server: cfg.name.clone(),
         inner,
         generation,
-    })
+    }
 }
 
 enum HttpReply {
@@ -424,48 +482,15 @@ enum HttpReply {
     Sse(Vec<String>),
 }
 
+/// One POST. The session id and the configured headers go on every
+/// request: a bearer token has to be on each call, not just the first.
 async fn http_post(
+    client: &reqwest::Client,
     url: &str,
     headers: &std::collections::BTreeMap<String, String>,
     session: &Mutex<Option<String>>,
     body: &[u8],
 ) -> Result<HttpReply> {
-    // Plain HTTP is a short-lived TCP connection. HTTPS needs TLS, so that
-    // scheme goes through reqwest; the request is the same either way.
-    if url.starts_with("https://") {
-        return https_post(url, headers, session, body).await;
-    }
-    let parsed = parse_http_url(url)?;
-    let mut stream = tokio::net::TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-    let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
-        parsed.path, parsed.host_header, body.len()
-    );
-    if let Some(sid) = session.lock().await.clone() {
-        req.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
-    }
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    stream.write_all(body).await?;
-    let (status, resp_headers, resp_body) = read_http(&mut stream).await?;
-    finish_http(status, resp_headers, &resp_body, session).await
-}
-
-/// The same POST over TLS. The session id and the configured headers go on
-/// every request: a bearer token has to be on each call, not just the first.
-async fn https_post(
-    url: &str,
-    headers: &std::collections::BTreeMap<String, String>,
-    session: &Mutex<Option<String>>,
-    body: &[u8],
-) -> Result<HttpReply> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("https client")?;
     let mut req = client
         .post(url)
         .header("content-type", "application/json")
@@ -479,14 +504,19 @@ async fn https_post(
     }
     let resp = req.send().await.with_context(|| format!("POST {url}"))?;
     let status = resp.status().as_u16();
-    let mut resp_headers = HashMap::new();
+    let resp_headers = header_map(&resp);
+    let resp_body = resp.bytes().await.context("reading http body")?;
+    finish_http(status, resp_headers, &resp_body, session).await
+}
+
+fn header_map(resp: &reqwest::Response) -> HashMap<String, String> {
+    let mut out = HashMap::new();
     for (k, v) in resp.headers() {
         if let Ok(value) = v.to_str() {
-            resp_headers.insert(k.as_str().to_ascii_lowercase(), value.to_string());
+            out.insert(k.as_str().to_ascii_lowercase(), value.to_string());
         }
     }
-    let resp_body = resp.bytes().await.context("reading https body")?;
-    finish_http(status, resp_headers, &resp_body, session).await
+    out
 }
 
 /// A non-2xx is the server refusing the request, and a 401 names the header
@@ -498,12 +528,7 @@ async fn finish_http(
     session: &Mutex<Option<String>>,
 ) -> Result<HttpReply> {
     if !(200..300).contains(&status) {
-        let text = String::from_utf8_lossy(resp_body);
-        let challenge = resp_headers.get("www-authenticate").map(String::as_str).unwrap_or("");
-        if challenge.is_empty() {
-            return Err(anyhow!("HTTP {status}: {text}"));
-        }
-        return Err(anyhow!("HTTP {status}: {text} ({challenge})"));
+        return Err(refused(status, &resp_headers, resp_body));
     }
     if let Some(sid) = resp_headers.get("mcp-session-id") {
         *session.lock().await = Some(sid.clone());
@@ -516,108 +541,234 @@ async fn finish_http(
     }
 }
 
-struct ParsedUrl {
-    host: String,
-    port: u16,
-    host_header: String,
-    path: String,
-}
-
-fn parse_http_url(url: &str) -> Result<ParsedUrl> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("not an http url: {url}"))?;
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let path = format!("/{path}");
-    let (host, port) = if let Some((h, p)) = authority.split_once(':') {
-        (h.to_string(), p.parse().unwrap_or(80))
-    } else {
-        (authority.to_string(), 80)
-    };
-    Ok(ParsedUrl {
-        host_header: authority.to_string(),
-        host,
-        port,
-        path,
-    })
-}
-
-async fn read_http(stream: &mut tokio::net::TcpStream) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
-    use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 8192];
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") && body_complete(&buf) {
-            break;
-        }
-        if buf.len() > 8 * 1024 * 1024 {
-            break;
-        }
+/// The error for a non-2xx. The refresh decision reads `HTTP 401` and the
+/// challenge in parentheses, so the shape is the same for POST and GET.
+fn refused(status: u16, resp_headers: &HashMap<String, String>, resp_body: &[u8]) -> anyhow::Error {
+    let text = String::from_utf8_lossy(resp_body);
+    let challenge = resp_headers.get("www-authenticate").map(String::as_str).unwrap_or("");
+    if challenge.is_empty() {
+        return anyhow!("HTTP {status}: {text}");
     }
-    let header_end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow!("truncated http response"))?;
-    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let body = buf[header_end + 4..].to_vec();
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status: u16 = status_line.split_whitespace().nth(1).unwrap_or("0").parse().unwrap_or(0);
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-    Ok((status, headers, body))
+    anyhow!("HTTP {status}: {text} ({challenge})")
 }
 
-fn body_complete(buf: &[u8]) -> bool {
-    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]);
-    let len = head.lines().find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        if k.eq_ignore_ascii_case("content-length") {
-            v.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    });
-    match len {
-        // A length says when to stop. No length means the body runs until
-        // the server closes, which is what a chunked response does; treating
-        // that as already finished returns the headers and then waits on a
-        // connection the server is still writing to.
-        Some(n) => buf.len() >= header_end + 4 + n,
-        None => false,
-    }
+/// One server-sent event. `event` is empty when the server named none,
+/// which the SSE spec reads as `message`.
+#[derive(Debug, PartialEq)]
+struct SseEvent {
+    event: String,
+    data: String,
 }
 
-fn parse_sse(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut data = String::new();
-    for line in body.split('\n') {
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
+/// Server-sent events, fed bytes as they arrive. A read can end anywhere,
+/// inside a line or between its `\r` and `\n`, so the partial line is
+/// kept until the rest comes. An event is its fields up to a blank line.
+#[derive(Default)]
+struct SseParser {
+    line: Vec<u8>,
+    event: String,
+    data: String,
+}
+
+impl SseParser {
+    fn push(&mut self, bytes: &[u8], out: &mut VecDeque<SseEvent>) {
+        for &b in bytes {
+            if b == b'\n' {
+                let mut line = std::mem::take(&mut self.line);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                self.field(&String::from_utf8_lossy(&line), out);
+            } else {
+                self.line.push(b);
             }
-            data.push_str(rest.trim_start());
-        } else if line.is_empty() && !data.is_empty() {
-            out.push(std::mem::take(&mut data));
         }
     }
-    if !data.is_empty() {
-        out.push(data);
+
+    /// A body that has ended. Its last event counts without the blank line.
+    fn finish(&mut self, out: &mut VecDeque<SseEvent>) {
+        if !self.line.is_empty() {
+            self.push(b"\n", out);
+        }
+        self.field("", out);
     }
-    out
+
+    fn field(&mut self, line: &str, out: &mut VecDeque<SseEvent>) {
+        if line.is_empty() {
+            let event = std::mem::take(&mut self.event);
+            let data = std::mem::take(&mut self.data);
+            // An event with no `data:` line is not dispatched.
+            if let Some(data) = data.strip_suffix('\n') {
+                out.push_back(SseEvent { event, data: data.to_string() });
+            }
+            return;
+        }
+        // A line starting with `:` is a comment: its field name is empty.
+        let (name, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match name {
+            "event" => self.event = value.to_string(),
+            "data" => {
+                self.data.push_str(value);
+                self.data.push('\n');
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `data` of every event in a whole body, such as a POST answered
+/// as `text/event-stream`.
+fn parse_sse(body: &str) -> Vec<String> {
+    let mut parser = SseParser::default();
+    let mut out = VecDeque::new();
+    parser.push(body.as_bytes(), &mut out);
+    parser.finish(&mut out);
+    out.into_iter().map(|e| e.data).collect()
+}
+
+/// An open `text/event-stream` response, read one event at a time.
+struct EventStream {
+    resp: reqwest::Response,
+    parser: SseParser,
+    queued: VecDeque<SseEvent>,
+}
+
+impl EventStream {
+    /// `None` once the server closes the stream.
+    async fn next(&mut self) -> Result<Option<SseEvent>> {
+        loop {
+            if let Some(event) = self.queued.pop_front() {
+                return Ok(Some(event));
+            }
+            let Some(chunk) = self.resp.chunk().await.context("reading event stream")? else {
+                return Ok(None);
+            };
+            self.parser.push(&chunk, &mut self.queued);
+        }
+    }
+}
+
+/// GET an event stream. `None` is a server with no stream to offer: a
+/// 405, which is how Streamable HTTP says so, or a 2xx that is not
+/// `text/event-stream`.
+async fn open_events(req: reqwest::RequestBuilder, url: &str) -> Result<Option<EventStream>> {
+    let resp = req
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    let status = resp.status().as_u16();
+    if status == 405 {
+        return Ok(None);
+    }
+    let headers = header_map(&resp);
+    if !(200..300).contains(&status) {
+        let body = resp.bytes().await.unwrap_or_default();
+        return Err(refused(status, &headers, &body));
+    }
+    if !headers.get("content-type").is_some_and(|c| c.contains("text/event-stream")) {
+        return Ok(None);
+    }
+    Ok(Some(EventStream { resp, parser: SseParser::default(), queued: VecDeque::new() }))
+}
+
+/// Hand each `message` event to `handle_incoming` until the stream ends.
+/// `false` means the connection was stopped first.
+async fn pump(
+    name: &str,
+    events: &mut EventStream,
+    inner: &ConnInner,
+    changed: &mpsc::Sender<SchemaEvent>,
+    generation: u64,
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        let next = tokio::select! {
+            next = events.next() => next,
+            _ = stopped(stop) => return false,
+        };
+        match next {
+            Ok(Some(event)) => {
+                if !(event.event.is_empty() || event.event == "message") {
+                    continue;
+                }
+                match serde_json::from_str::<Message>(&event.data) {
+                    Ok(msg) => handle_incoming(name, msg, inner, changed, generation).await,
+                    Err(_) => tracing::debug!(server = %name, "non-json event: {}", event.data),
+                }
+            }
+            Ok(None) => return true,
+            Err(e) => {
+                tracing::debug!(server = %name, "{e}");
+                return true;
+            }
+        }
+    }
+}
+
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+/// The server's own stream on a Streamable HTTP connection. A
+/// `notifications/tools/list_changed` the server sends outside any request
+/// arrives here; without it, loom only learns at the next `tools/list`.
+/// Opened once `initialize` is answered, so it carries the session id.
+/// Reopened when the server closes it, and given up on a 405: that server
+/// has no stream to hold.
+async fn standing_get(
+    name: String,
+    client: reqwest::Client,
+    url: String,
+    headers: std::collections::BTreeMap<String, String>,
+    session: Arc<Mutex<Option<String>>>,
+    inner: Arc<ConnInner>,
+    changed: mpsc::Sender<SchemaEvent>,
+    generation: u64,
+) {
+    let mut stop = inner.stop.subscribe();
+    tokio::select! {
+        _ = inner.ready.notified() => {}
+        _ = stopped(&mut stop) => return,
+    }
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let mut req = client.get(&url);
+        if let Some(sid) = session.lock().await.clone() {
+            req = req.header("mcp-session-id", sid);
+        }
+        for (k, v) in &headers {
+            req = req.header(k, v);
+        }
+        let opened = tokio::select! {
+            opened = open_events(req, &url) => opened,
+            _ = stopped(&mut stop) => return,
+        };
+        match opened {
+            Ok(Some(mut events)) => {
+                let since = tokio::time::Instant::now();
+                if !pump(&name, &mut events, &inner, &changed, generation, &mut stop).await {
+                    return;
+                }
+                // A stream that stayed up a while closed normally; one the
+                // server drops at once is retried more and more slowly.
+                if since.elapsed() > Duration::from_secs(30) {
+                    wait = Duration::from_secs(1);
+                }
+            }
+            Ok(None) => {
+                tracing::debug!(server = %name, "server offers no standing GET stream");
+                return;
+            }
+            Err(e) => tracing::debug!(server = %name, "standing GET: {e}"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = stopped(&mut stop) => return,
+        }
+        wait = (wait * 2).min(Duration::from_secs(60));
+    }
 }
 
 async fn dial_sse(
@@ -626,84 +777,53 @@ async fn dial_sse(
     generation: u64,
 ) -> Result<Connection> {
     // SSE: open the event stream, read the `endpoint` event, then POST
-    // there. Implemented as HTTP with the endpoint captured on first event.
+    // there. The answers to those POSTs come back on this stream, so it is
+    // read for as long as the connection lives.
     let url = cfg.url.clone().context("sse server has no url")?;
-    let parsed = parse_http_url(&url)?;
-    let mut stream = tokio::net::TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
-        parsed.path, parsed.host_header
-    );
-    stream.write_all(req.as_bytes()).await?;
-    // Read until the endpoint event arrives (bounded).
-    let endpoint = read_sse_endpoint(&mut stream, &parsed).await?;
-    // Hand the rest of the stream to a reader task after swapping in a
-    // connection that posts to `endpoint`. Reuse the HTTP dial with the
-    // discovered endpoint as the URL.
-    let mut posted = cfg.clone();
-    posted.url = Some(endpoint);
-    posted.transport = Transport::Http;
-    // The GET stream stays open so the server can push list_changed. Read
-    // it in the background and forward notifications into `changed`.
+    let client = http_client()?;
+    let mut req = client.get(&url);
+    for (k, v) in &cfg.headers {
+        req = req.header(k, v);
+    }
+    let mut events = open_events(req, &url)
+        .await?
+        .ok_or_else(|| anyhow!("{url} did not answer with an event stream"))?;
+    let endpoint = tokio::time::timeout(Duration::from_secs(10), sse_endpoint(&mut events, &url))
+        .await
+        .map_err(|_| anyhow!("sse: no endpoint event"))??;
+    let conn = post_worker(cfg, &endpoint, client, Arc::new(Mutex::new(None)), changed.clone(), generation);
     let name = cfg.name.clone();
-    let changed_bg = changed.clone();
+    let inner = conn.inner.clone();
     tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        use tokio::io::AsyncReadExt;
-        loop {
-            match stream.read(&mut tmp).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&tmp[..n]);
-                    let text = String::from_utf8_lossy(&buf);
-                    if text.contains("notifications/tools/list_changed") {
-                        let _ = changed_bg
-                            .send(SchemaEvent::Changed { server: name.clone(), generation })
-                            .await;
-                        buf.clear();
-                    }
-                    if buf.len() > 1024 * 1024 {
-                        buf.clear();
-                    }
-                }
-            }
+        let mut stop = inner.stop.subscribe();
+        let server_ended = pump(&name, &mut events, &inner, &changed, generation, &mut stop).await;
+        // Nothing still waiting can be answered once the stream is gone,
+        // and nothing sent after this can be either.
+        inner.closed.store(true, Ordering::SeqCst);
+        fail_pending(&inner, anyhow!("{name}: event stream closed")).await;
+        // This stream is the only way answers come back, so once the server
+        // ends it the connection is dead and the pool should drop it.
+        // Unlike the Streamable HTTP standing GET, it is not reopened.
+        // A shutdown loom asked for (`server_ended == false`) reports nothing.
+        if server_ended {
+            let _ = changed.send(SchemaEvent::Closed { server: name.clone(), generation }).await;
         }
     });
-    dial_http(&posted, changed, generation).await
+    Ok(conn)
 }
 
-async fn read_sse_endpoint(stream: &mut tokio::net::TcpStream, base: &ParsedUrl) -> Result<String> {
-    use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 2048];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < deadline {
-        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
-            .await
-            .map_err(|_| anyhow!("sse: no endpoint event"))??;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        let text = String::from_utf8_lossy(&buf);
-        for event in parse_sse(&text) {
-            if event.starts_with("http://") || event.starts_with("/") {
-                if event.starts_with('/') {
-                    return Ok(format!("http://{}{}", base.host_header, event));
-                }
-                return Ok(event);
-            }
-        }
-        // Some servers send `event: endpoint\ndata: /mcp`.
-        if let Some(idx) = text.find("data:") {
-            let rest = text[idx + 5..].lines().next().unwrap_or("").trim();
-            if rest.starts_with('/') {
-                return Ok(format!("http://{}{}", base.host_header, rest));
-            }
-            if rest.starts_with("http://") {
-                return Ok(rest.to_string());
-            }
+/// The event that says where to POST. The SSE transport names it
+/// `endpoint`; some servers send the bare path with no event name. It is
+/// resolved against the stream's own URL, so a path keeps its scheme and
+/// host, `https` included.
+async fn sse_endpoint(events: &mut EventStream, base: &str) -> Result<String> {
+    while let Some(event) = events.next().await? {
+        let data = event.data.trim();
+        if event.event == "endpoint" || (event.event.is_empty() && !data.starts_with('{')) {
+            let url = reqwest::Url::parse(base)
+                .and_then(|b| b.join(data))
+                .with_context(|| format!("sse endpoint {data}"))?;
+            return Ok(url.to_string());
         }
     }
     Err(anyhow!("sse: server did not send an endpoint"))
@@ -725,6 +845,30 @@ mod tests {
         let events = parse_sse(body);
         assert_eq!(events.len(), 2);
         assert!(events[1].contains("list_changed"));
+    }
+
+    /// A stream read arrives in pieces that split lines, and the CRLF
+    /// between them, anywhere. Matching on text would also fire on a tool
+    /// whose description merely mentions the notification.
+    #[test]
+    fn sse_events_survive_split_reads() {
+        let stream = ": keepalive\r\n\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"x\",\"description\":\"notifications/tools/list_changed\"}]}}\r\n\r\nid: 3\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"method\":\"notifications/tools/list_changed\"}\r\n\r\nevent: endpoint\ndata: /messages?s=1\n\n";
+        let bytes = stream.as_bytes();
+        for cut in [1, 2, 3, 7, 64] {
+            let mut parser = SseParser::default();
+            let mut out = VecDeque::new();
+            for piece in bytes.chunks(cut) {
+                parser.push(piece, &mut out);
+            }
+            let events: Vec<SseEvent> = out.into_iter().collect();
+            assert_eq!(events.len(), 3, "cut {cut}: {events:?}");
+            let first: Message = serde_json::from_str(&events[0].data).unwrap();
+            assert!(first.is_response() && first.method.is_none());
+            assert_eq!(events[1].event, "");
+            let second: Message = serde_json::from_str(&events[1].data).unwrap();
+            assert_eq!(second.method.as_deref(), Some("notifications/tools/list_changed"));
+            assert_eq!(events[2], SseEvent { event: "endpoint".into(), data: "/messages?s=1".into() });
+        }
     }
 
     #[test]

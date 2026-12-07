@@ -89,3 +89,112 @@ for line in sys.stdin:
     pool.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Streamable HTTP backend that tells loom about a change only on the
+/// GET stream it holds open, never in a POST reply. Without the standing
+/// GET the notice never comes; loom would learn at the next `tools/list`.
+#[tokio::test]
+async fn a_change_pushed_on_the_standing_get_reaches_the_client() {
+    let dir = std::env::temp_dir().join(format!("loom-get-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("fake.py");
+    std::fs::write(
+        &fake,
+        r#"
+import json, queue, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+streams = []
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def answer(self, status, body=b"", ctype="application/json", extra=()):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "id" not in msg:
+            return self.answer(202)
+        method = msg.get("method")
+        extra = ()
+        if method == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "fake", "version": "1"}}
+            extra = (("Mcp-Session-Id", "s1"),)
+        elif self.headers.get("Mcp-Session-Id") != "s1":
+            return self.answer(400, b"no session")
+        elif method == "tools/list":
+            result = {"tools": [{"name": "search", "inputSchema": schema}]}
+        elif method == "tools/call":
+            # loom opens the GET after initialize, on its own task. Under
+            # load the call can get here first, and a notice pushed to no
+            # stream is lost, so wait for one.
+            deadline = time.time() + 5
+            while not streams and time.time() < deadline:
+                time.sleep(0.01)
+            schema["properties"]["limit"] = {"type": "integer"}
+            for q in streams:
+                q.put({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            result = {"content": [{"type": "text", "text": "bumped"}], "isError": False}
+        else:
+            result = {}
+        self.answer(200, json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}).encode(), extra=extra)
+    def do_GET(self):
+        if self.headers.get("Mcp-Session-Id") != "s1":
+            return self.answer(400, b"no session")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        q = queue.Queue()
+        streams.append(q)
+        while True:
+            self.wfile.write(("data: " + json.dumps(q.get()) + "\n\n").encode())
+            self.wfile.flush()
+server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+"#,
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new("python3")
+        .arg(&fake)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    use tokio::io::AsyncBufReadExt;
+    let mut port = String::new();
+    tokio::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut port).await.unwrap();
+
+    let mut cfg = loom::test_config(&fake);
+    let server = &mut cfg.servers[0];
+    server.command = None;
+    server.args.clear();
+    server.transport = loom::config::Transport::Http;
+    server.url = Some(format!("http://127.0.0.1:{}/mcp", port.trim()));
+    let pool = loom::Pool::start(&cfg, &dir).await;
+    let mut bus = pool.subscribe();
+
+    let first = pool.list_all().await;
+    assert_eq!(first.len(), 1, "the fake lists one tool");
+    let changed = pool.call("docs__bump", json!({})).await.expect("bump call");
+    assert_eq!(changed["content"][0]["text"], "bumped");
+
+    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+        .await
+        .expect("the notice pushed on the GET stream arrives")
+        .expect("schema notice");
+    assert_eq!(notice.server, "docs");
+    assert!(notice
+        .tools
+        .iter()
+        .any(|t| t.spec.input_schema.as_ref().and_then(|s| s["properties"].get("limit")).is_some()));
+
+    pool.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

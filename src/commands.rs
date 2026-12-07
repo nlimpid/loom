@@ -7,10 +7,13 @@
 //! all depend on it. This module does not talk to a backend.
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use serde_json::{Map, Number, Value};
 
 use crate::pool::ExposedTool;
+use crate::protocol::Tool;
+use crate::schema_diff;
 
 /// What the words asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,8 +53,7 @@ pub struct FlagError {
     pub flag: Option<String>,
     /// The listed property a typo was probably meant to be.
     pub suggest: Option<String>,
-    /// The flag was in the schema before its last change. Always false
-    /// here; see [`unknown_flag`].
+    /// The flag was in the schema before its last change.
     pub removed: bool,
 }
 
@@ -140,9 +142,14 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// The same tool in the list before its server's last schema change, and
+/// when loom saw that change. It words an unknown flag and marks new ones
+/// in help.
+pub type Previous<'a> = Option<(&'a Tool, SystemTime)>;
+
 /// Bind the words after the tool name to `tool`'s input schema. `base`
 /// is `--json`, the arguments the flags are laid over.
-pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>) -> Result<Bound, FlagError> {
+pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>, previous: Previous) -> Result<Bound, FlagError> {
     let schema = input_schema(tool);
     let props = properties(&schema);
     let names: Vec<&str> = props.keys().map(|k| k.as_str()).collect();
@@ -158,7 +165,7 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>) -> Result
         i += 1;
         let Some(body) = word.strip_prefix("--").filter(|b| !b.is_empty()) else {
             if word == "-h" {
-                return Ok(Bound::Help(help_text(tool)));
+                return Ok(Bound::Help(help_text(tool, previous)));
             }
             return Err(FlagError {
                 kind: FlagErrorKind::BadValue,
@@ -197,7 +204,7 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>) -> Result
                 }
                 // loom's own options, when the schema does not use the name.
                 match name {
-                    "help" => return Ok(Bound::Help(help_text(tool))),
+                    "help" => return Ok(Bound::Help(help_text(tool, previous))),
                     "output" => {
                         let value = take(name, inline, argv, &mut i)?;
                         if value != "text" && value != "json" {
@@ -227,7 +234,7 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>) -> Result
                     _ => {}
                 }
                 if refuses_unknown(&schema, &props) {
-                    return Err(unknown_flag(tool, name, &names));
+                    return Err(unknown_flag(tool, name, previous));
                 }
                 // An open schema: send it under the name typed.
                 let value = match inline {
@@ -293,23 +300,14 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>) -> Result
     Ok(Bound::Call { arguments: Value::Object(args), output })
 }
 
-/// SEAM (step 6): `crate::schema_diff::unknown_flag(flag, &tool.spec,
-/// previous)` words this refusal and knows whether the flag was removed.
-/// It needs the pool's previous list (step 3). Until both land, this
-/// suggests from the current schema and `removed` is false.
-fn unknown_flag(tool: &ExposedTool, flag: &str, names: &[&str]) -> FlagError {
-    let near = suggest(flag, names.iter().copied());
-    let message = match near {
-        Some(p) => format!("{} has no --{flag}; did you mean --{p}?", display_name(tool)),
-        None if names.is_empty() => format!("{} takes no flags", display_name(tool)),
-        None => format!("{} has no --{flag}; its flags are {}", display_name(tool), flags_of(names).join(", ")),
-    };
+fn unknown_flag(tool: &ExposedTool, flag: &str, previous: Previous) -> FlagError {
+    let said = schema_diff::unknown_flag(flag, &tool.spec, previous);
     FlagError {
         kind: FlagErrorKind::UnknownFlag,
-        message,
+        message: format!("{}: {}", display_name(tool), said.message),
         flag: Some(flag.to_string()),
-        suggest: near.map(str::to_string),
-        removed: false,
+        suggest: said.suggest,
+        removed: said.removed,
     }
 }
 
@@ -432,8 +430,9 @@ fn display_name(tool: &ExposedTool) -> String {
 }
 
 /// Help is the schema, not a file someone wrote. A flag is shown as
-/// listed; its kebab-case form also works.
-pub fn help_text(tool: &ExposedTool) -> String {
+/// listed; its kebab-case form also works. A flag the last change added
+/// says so.
+pub fn help_text(tool: &ExposedTool, previous: Previous) -> String {
     let mut lines = vec![format!("loom call {}", display_name(tool))];
     if let Some(about) = tool.spec.description.as_deref().filter(|d| !d.is_empty()) {
         lines.push(String::new());
@@ -447,6 +446,7 @@ pub fn help_text(tool: &ExposedTool) -> String {
         return lines.join("\n");
     }
     let required = required(&schema);
+    let added = previous.map(|(old, at)| (schema_diff::diff(old, &tool.spec).added, schema_diff::clock(at)));
     for (name, spec) in &props {
         let kind = match scalar_type(spec) {
             Some("array") => format!("{}, repeatable", scalar_type(spec.get("items").unwrap_or(&Value::Null)).unwrap_or("value")),
@@ -455,6 +455,11 @@ pub fn help_text(tool: &ExposedTool) -> String {
         };
         let need = if required.contains(name) { "required" } else { "optional" };
         let mut tail = format!("{kind}, {need}");
+        if let Some((added, at)) = &added {
+            if added.contains(name) {
+                tail.push_str(&format!(", new since {at}"));
+            }
+        }
         if let Some(choices) = spec.get("enum").and_then(|e| e.as_array()) {
             let listed: Vec<String> = choices.iter().map(choice_text).collect();
             tail.push_str(&format!(", one of {}", listed.join("|")));
@@ -520,10 +525,10 @@ mod tests {
 
     #[test]
     fn a_numeric_token_stays_a_string_for_a_string_property() {
-        let args = call(bind(&issue(), &words(&["--title", "0123"]), None).unwrap());
+        let args = call(bind(&issue(), &words(&["--title", "0123"]), None, None).unwrap());
         assert_eq!(args["title"], json!("0123"));
         // and a string takes the next word even when it looks like a flag value
-        let args = call(bind(&issue(), &words(&["--title", "-5"]), None).unwrap());
+        let args = call(bind(&issue(), &words(&["--title", "-5"]), None, None).unwrap());
         assert_eq!(args["title"], json!("-5"));
     }
 
@@ -543,13 +548,13 @@ mod tests {
 
     #[test]
     fn a_repeated_flag_becomes_an_array() {
-        let args = call(bind(&issue(), &words(&["--title", "t", "--labels", "bug", "--labels", "p1"]), None).unwrap());
+        let args = call(bind(&issue(), &words(&["--title", "t", "--labels", "bug", "--labels", "p1"]), None, None).unwrap());
         assert_eq!(args["labels"], json!(["bug", "p1"]));
     }
 
     #[test]
     fn a_large_integer_keeps_its_digits() {
-        let args = call(bind(&issue(), &words(&["--title", "t", "--limit", "9007199254740993"]), None).unwrap());
+        let args = call(bind(&issue(), &words(&["--title", "t", "--limit", "9007199254740993"]), None, None).unwrap());
         assert_eq!(args["limit"].to_string(), "9007199254740993");
     }
 
@@ -559,53 +564,73 @@ mod tests {
             "search",
             json!({"type": "object", "properties": {"q": {"type": "string"}}, "additionalProperties": true}),
         );
-        let args = call(bind(&open, &words(&["--q", "x", "--page-size", "5"]), None).unwrap());
+        let args = call(bind(&open, &words(&["--q", "x", "--page-size", "5"]), None, None).unwrap());
         assert_eq!(args["page-size"], json!(5));
         // The same flag against a closed schema is refused.
         let closed = tool("search", json!({"type": "object", "properties": {"q": {"type": "string"}}}));
-        let err = bind(&closed, &words(&["--q", "x", "--page-size", "5"]), None).unwrap_err();
+        let err = bind(&closed, &words(&["--q", "x", "--page-size", "5"]), None, None).unwrap_err();
         assert_eq!(err.kind, FlagErrorKind::UnknownFlag);
     }
 
     #[test]
     fn a_typo_gets_a_suggestion() {
-        let err = bind(&issue(), &words(&["--title", "t", "--limt", "3"]), None).unwrap_err();
+        let err = bind(&issue(), &words(&["--title", "t", "--limt", "3"]), None, None).unwrap_err();
         assert_eq!(err.kind, FlagErrorKind::UnknownFlag);
         assert_eq!(err.flag.as_deref(), Some("limt"));
         assert_eq!(err.suggest.as_deref(), Some("limit"));
         assert!(err.message.contains("--limit"), "{err}");
-        // "removed" needs the previous list; see `unknown_flag`.
         assert!(!err.removed);
     }
 
     #[test]
+    fn a_removed_flag_says_when_and_help_marks_the_new_one() {
+        // Before the change the tool took --draft and no --labels.
+        let old = tool("create_issue", json!({"type": "object", "properties": {"title": {}, "draft": {}}})).spec;
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(14 * 3600 + 2 * 60);
+        let mut now = issue();
+        now.spec.input_schema.as_mut().unwrap()["properties"].as_object_mut().unwrap().remove("draft");
+        let err = bind(&now, &words(&["--title", "t", "--draft"]), None, Some((&old, at))).unwrap_err();
+        assert_eq!(err.kind, FlagErrorKind::UnknownFlag);
+        assert!(err.removed);
+        assert_eq!(err.suggest, None);
+        assert_eq!(err.message, "github create_issue: --draft was removed from the schema at 14:02 UTC");
+
+        let help = help_text(&now, Some((&old, at)));
+        let line = |flag: &str| help.lines().find(|l| l.trim_start().starts_with(&format!("--{flag} "))).unwrap().to_string();
+        assert!(line("labels").contains("new since 14:02 UTC"), "{help}");
+        assert!(line("limit").contains("new since"), "{help}");
+        assert!(!line("title").contains("new since"), "{help}");
+        assert!(!help_text(&now, None).contains("new since"));
+    }
+
+    #[test]
     fn a_boolean_never_takes_the_next_word() {
-        let err = bind(&issue(), &words(&["--draft", "--title", "t", "yes"]), None).unwrap_err();
+        let err = bind(&issue(), &words(&["--draft", "--title", "t", "yes"]), None, None).unwrap_err();
         assert!(err.message.contains("takes flags, not yes"), "{err}");
-        let args = call(bind(&issue(), &words(&["--title", "t", "--no-draft"]), None).unwrap());
+        let args = call(bind(&issue(), &words(&["--title", "t", "--no-draft"]), None, None).unwrap());
         assert_eq!(args["draft"], json!(false));
     }
 
     #[test]
     fn a_value_outside_the_enum_lists_the_choices() {
         let t = tool("set", json!({"type": "object", "properties": {"state": {"type": "string", "enum": ["open", "closed"]}}}));
-        let err = bind(&t, &words(&["--state", "shut"]), None).unwrap_err();
+        let err = bind(&t, &words(&["--state", "shut"]), None, None).unwrap_err();
         assert_eq!(err.kind, FlagErrorKind::BadValue);
         assert!(err.message.contains("open, closed"), "{err}");
     }
 
     #[test]
     fn help_is_loom_s_unless_the_schema_has_a_help_property() {
-        assert!(matches!(bind(&issue(), &words(&["--help"]), None), Ok(Bound::Help(_))));
+        assert!(matches!(bind(&issue(), &words(&["--help"]), None, None), Ok(Bound::Help(_))));
         let t = tool("man", json!({"type": "object", "properties": {"help": {"type": "string"}}}));
-        let args = call(bind(&t, &words(&["--help", "ls"]), None).unwrap());
+        let args = call(bind(&t, &words(&["--help", "ls"]), None, None).unwrap());
         assert_eq!(args["help"], json!("ls"));
     }
 
     #[test]
     fn flags_lay_over_the_json_base() {
         let base = json!({"title": "from json", "limit": 1});
-        let args = call(bind(&issue(), &words(&["--limit", "2"]), Some(&base)).unwrap());
+        let args = call(bind(&issue(), &words(&["--limit", "2"]), Some(&base), None).unwrap());
         assert_eq!(args, json!({"title": "from json", "limit": 2}));
     }
 }

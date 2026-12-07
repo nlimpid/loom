@@ -758,15 +758,24 @@ impl Pool {
             let slots = self.slots.read().await;
             slots.get(server).and_then(|s| s.changed_at)
         };
-        let note = json!({
-            "server": server,
-            "tool": tool,
-            "before": before,
-            "after": after,
-            "changedAt": changed_at
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs()),
-        });
+        // A tool missing on one side diffs as one with no properties;
+        // `listed` says whether it is still there.
+        let none = Tool {
+            name: tool.to_string(),
+            title: None,
+            description: None,
+            input_schema: None,
+            output_schema: None,
+            annotations: None,
+            meta: None,
+        };
+        let mut note = json!(crate::schema_diff::diff(before.unwrap_or(&none), after.unwrap_or(&none)));
+        note["server"] = json!(server);
+        note["tool"] = json!(tool);
+        note["listed"] = json!(after.is_some());
+        note["changedAt"] = json!(changed_at
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()));
         Ok(with_schema_note(outcome, note))
     }
 

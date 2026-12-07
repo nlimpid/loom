@@ -33,6 +33,9 @@ for line in sys.stdin:
         # "grows": the second list has --limit, and nothing announces it.
         if mode == "grows" and lists > 1:
             props["limit"] = {"type": "integer"}
+        # "swaps": --limit becomes --cursor on the second list, unannounced.
+        if mode == "swaps":
+            props["limit" if lists == 1 else "cursor"] = {"type": "integer"}
         reply(msg["id"], {"tools": [{"name": "x", "inputSchema": {"type": "object", "properties": props}}]})
     elif method == "tools/call":
         args = msg["params"].get("arguments") or {}
@@ -121,6 +124,33 @@ async fn a_refusal_re_lists_first() {
     assert_eq!(body["suggest"], "limit");
     assert_eq!(f.count("docs", "tools/list"), 3);
     assert_eq!(f.count("docs", "tools/call"), 1, "a refused call never reaches the backend");
+}
+
+#[tokio::test]
+async fn a_removed_flag_says_removed_and_help_marks_the_new_one() {
+    let f = Fixture::new("swaps", &[("docs", "swaps")]).await;
+    // A refusal re-lists, and the re-list finds --limit gone and --cursor new.
+    let (status, body) = f.call("docs", "x", &["--bogus"]).await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["removed"], false);
+    assert!(body["error"].as_str().unwrap().contains("the flags are --cursor, --q"), "{body}");
+
+    let (status, body) = f.call("docs", "x", &["--limit", "3"]).await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["kind"], "unknown_flag");
+    assert_eq!(body["flag"], "limit");
+    assert_eq!(body["removed"], true);
+    assert_eq!(body["suggest"], Value::Null);
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("--limit was removed from the schema at "), "{body}");
+
+    let (status, body) = f.call("docs", "x", &["--help"]).await;
+    assert_eq!(status, 200, "{body}");
+    let help = body["help"].as_str().unwrap();
+    let cursor = help.lines().find(|l| l.contains("--cursor")).unwrap();
+    assert!(cursor.contains("new since"), "{help}");
+    assert!(!help.lines().find(|l| l.contains("--q ")).unwrap().contains("new since"), "{help}");
+    assert_eq!(f.count("docs", "tools/call"), 0);
 }
 
 #[tokio::test]

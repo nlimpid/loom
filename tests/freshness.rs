@@ -250,8 +250,11 @@ async fn a_rejected_call_carries_the_schema_change() {
     let result = pool.call("docs__search", json!({"q": "x"})).await.unwrap();
     assert_eq!(result["isError"], true);
     let note = &result["_meta"]["loom/schema"];
-    assert_eq!(note["before"]["inputSchema"]["required"], json!(["q"]));
-    assert_eq!(note["after"]["inputSchema"]["required"], json!(["q", "limit"]));
+    assert_eq!(note["added"], json!(["limit"]));
+    assert_eq!(note["requiredAdded"], json!(["limit"]));
+    assert_eq!(note["removed"], json!([]));
+    assert_eq!(note["listed"], true);
+    assert!(note["changedAt"].is_u64(), "{note}");
     assert_eq!(fake.count("tools/call"), 1, "the call is not sent again");
     pool.shutdown().await;
 }

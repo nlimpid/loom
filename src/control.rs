@@ -61,23 +61,31 @@ pub async fn call(pool: &Pool, body: &[u8]) -> (u16, Value) {
             Ok(t) => t,
             Err(e) => return (502, json!({"error": format!("{server}: tools/list failed: {e}")})),
         };
+        // Read after the list, so a re-list that found the change has
+        // already kept the list before it.
+        let previous = pool.previous(&server).await;
         let refusal = match find(&server, &tools, &body.tool) {
-            Ok(tool) => match commands::bind(tool, &body.argv, body.json.as_ref()) {
-                Ok(Bound::Help(text)) => return (200, json!({"help": text})),
-                Ok(Bound::Call { arguments, output }) => {
-                    return match pool.call_on(&server, &tool.tool, arguments).await {
-                        Ok(result) => {
-                            let mut out = json!({"result": result});
-                            if let Some(o) = output {
-                                out["output"] = json!(o);
+            Ok(tool) => {
+                let before = previous
+                    .as_ref()
+                    .and_then(|(old, at)| Some((old.tools.iter().find(|t| t.name == tool.tool)?, *at)));
+                match commands::bind(tool, &body.argv, body.json.as_ref(), before) {
+                    Ok(Bound::Help(text)) => return (200, json!({"help": text})),
+                    Ok(Bound::Call { arguments, output }) => {
+                        return match pool.call_on(&server, &tool.tool, arguments).await {
+                            Ok(result) => {
+                                let mut out = json!({"result": result});
+                                if let Some(o) = output {
+                                    out["output"] = json!(o);
+                                }
+                                (200, out)
                             }
-                            (200, out)
-                        }
-                        Err(e) => (502, json!({"error": e.to_string()})),
-                    };
+                            Err(e) => (502, json!({"error": e.to_string()})),
+                        };
+                    }
+                    Err(e) => flag_refusal(&e),
                 }
-                Err(e) => flag_refusal(&e),
-            },
+            }
             Err(refusal) => refusal,
         };
         if relisted {

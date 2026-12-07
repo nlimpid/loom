@@ -78,7 +78,7 @@ Re-listing is driven by calls, never by a timer, so a stopped server is not woke
 
 A change is a change in a tool's name, description, `inputSchema` or `outputSchema`. Each tool's key is a SHA-256 of those, with object keys sorted, and a server's fingerprint is a hash of its sorted tool keys, so key order and list order are not changes.
 
-When a backend rejects a call (JSON-RPC `-32602` or `-32601`, or a result with `isError: true`) and the list loom held was not just asked for, loom lists once more. If the tool's key moved, the result carries `_meta["loom/schema"]` with the tool as it was (`before`), as it is now (`after`), and when loom saw the change (`changedAt`, Unix seconds). The call is not sent again.
+When a backend rejects a call (JSON-RPC `-32602` or `-32601`, or a result with `isError: true`) and the list loom held was not just asked for, loom lists once more. If the tool's key moved, the result carries `_meta["loom/schema"]`: the top-level properties the change `added`, `removed` and `retyped`, the ones it made required (`requiredAdded`) or optional (`requiredRemoved`), whether the tool is still `listed`, and when loom saw the change (`changedAt`, Unix seconds). The call is not sent again.
 
 `tools/call` of an unknown name comes back as an MCP tool error, not a transport error, naming the tool. A backend that cannot be reached is left out of `tools/list`, not failed as a whole. Servers are listed at the same time, so one slow server does not hold the others.
 
@@ -92,6 +92,7 @@ Each server's last list, and the previous list with when it changed, is saved to
 - A boolean flag is `--x` or `--x=false`, and `--no-x` when the schema has no `no-x`. A string takes the next word as typed, even `-5` or `0123`. An integer keeps every digit. Repeating an array flag appends. Anything else is read as JSON, or sent as a string.
 - `--json` is the base the flags are laid over. After the tool name, `--json`, `--output` and `--help` are loom's only when the schema has no property of that name.
 - A call is made against the cached list. A refusal (unknown tool, unknown flag, missing or bad value) is made only after listing that server again, so a flag the backend added without saying so is accepted. An unknown flag is refused only when the schema closes its properties; with `additionalProperties: true` or a top-level `anyOf`, `oneOf`, `allOf` or `$ref`, it is sent and the backend decides.
+- An unknown flag says why. A flag that was in the list before the server's last change says when it went: `--limit was removed from the schema at 14:02 UTC`, with `removed: true` in the 422. Otherwise a flag close to a current one gets `did you mean --limit` and `suggest`, and anything else gets the tool's flags. `--help` marks each flag that change added, `new since 14:02 UTC`.
 - A tool call is never resent.
 - `--output text` prints each text item, a one-line note for any other item, and `structuredContent` when there is no text. A tool error goes to stderr. `--output json` prints the raw result.
 - Exit codes: 0 done, 1 the tool reported an error, 2 refused, 3 the daemon or the backend could not be reached.

@@ -1,5 +1,7 @@
 import { effect, Scroll, signal, Text, View, type JSX } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
+import { Menu } from "nsh/desktop";
+import { promptForUpdate } from "nsh/updater";
 import { api, how, splitCommand, type ServerRow, type Status, type ToolRow } from "./api";
 import { ensureDaemon } from "./daemon";
 
@@ -60,6 +62,28 @@ async function loadTools() {
 }
 
 function App() {
+  effect(() => {
+    // About in the first menu makes it the app menu, and NSH keeps the
+    // standard items around it. Check for Updates asks the same latest.json
+    // the install script reads. In a development run the check does nothing.
+    Menu.setApplicationMenu([
+      {
+        label: "loom",
+        submenu: [
+          { role: "about" },
+          { type: "separator" },
+          { label: "Check for Updates…", onSelect: () => promptForUpdate() },
+          { type: "separator" },
+          { role: "hide" },
+          { role: "hideOthers" },
+          { role: "showAll" },
+          { type: "separator" },
+          { role: "quit" },
+        ],
+      },
+    ]);
+    promptForUpdate({ quiet: true });
+  });
   effect(() => {
     let timer: ReturnType<typeof setInterval> | null = null;
     ensureDaemon()

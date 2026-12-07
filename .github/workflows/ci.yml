@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
 
 env:
@@ -23,6 +25,8 @@ jobs:
   macos:
     name: macOS app
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -40,5 +44,25 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: loom-macos
-          path: macos/.nsh/out/loom.app
+          path: |
+            macos/.nsh/out/loom.app
+            macos/.nsh/out/loom-*.tar.gz
           if-no-files-found: error
+      - name: Write the update manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: macos
+        run: |
+          "$HOME/.local/bin/nsh" update-manifest .nsh/out/loom-*.tar.gz \
+            --notes ../CHANGES.md \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}" \
+            -o .nsh/out
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            macos/.nsh/out/loom-*.tar.gz \
+            macos/.nsh/out/latest.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber

@@ -14,6 +14,18 @@ This is the part of [magpie](https://github.com/yetone/magpie)'s MCP hub worth k
 
 ## Install
 
+On a Mac:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nlimpid/loom/main/install.sh | sh
+```
+
+That puts `loom.app` in `/Applications` (or `~/Applications`) and links `loom` into `~/.local/bin`. Running it again reads `latest.json` from the newest GitHub release, checks the archive's SHA-256, and replaces the app when the version there is newer. The app does the same check when it opens, and from Check for Updates in the menu.
+
+`LOOM_VERSION=0.0.1`, or `--version 0.0.1`, installs that release. `--check` says whether a newer one is out and installs nothing.
+
+From a checkout, the daemon alone:
+
 ```sh
 cargo install --path .
 ```
@@ -89,6 +101,8 @@ A backend changes its tools in either of two ways, and both are forwarded:
 ## The Mac app
 
 `macos/` is a [Native Shell](https://nsh.dev) window. Opening the app starts the daemon it shipped, unless one is already answering on port 3427, and then talks to that daemon's control API. The window does not speak MCP. A tool row shows the command it became: `loom call github create-issue`.
+
+The packaged app checks `nsh.json`'s updater, `nlimpid/loom`, for `latest.json` on the newest GitHub release. A newer version is downloaded, checked, and replaces the app. That is the same file `install.sh` reads, so an update from the menu and an update from the script install the same bytes. A release is an archive named `loom-<version>-<os>-<arch>.tar.gz` (a `.zip` on Windows), plus `latest.json` written by `nsh update-manifest`. v0.0.1 was published before that, as `loom-0.0.1-macos.zip`; the script still installs it, and the next release is the first the app can replace itself with.
 
 ```sh
 loom serve

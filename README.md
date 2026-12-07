@@ -20,7 +20,7 @@ This is the part of [magpie](https://github.com/yetone/magpie)'s MCP hub worth k
 cargo install --path .
 ```
 
-Rust 1.80 or newer.
+Rust 1.88 or newer. `rust-toolchain.toml` pins 1.88, so rustup fetches it in this checkout.
 
 ## Use
 

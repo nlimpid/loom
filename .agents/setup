@@ -15,21 +15,33 @@ step() {
   echo "    ${label} took $(( $(date +%s) - start ))s"
 }
 
-need_rust=0
-if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
-  need_rust=1
-else
-  rust_minor=$(rustc --version | sed -n 's/^rustc 1\.\([0-9][0-9]*\).*/\1/p')
-  if [[ -z "${rust_minor}" || "${rust_minor}" -lt 80 ]]; then
-    echo "rustc $(rustc --version) is older than the 1.80 pin in Cargo.toml" >&2
-    exit 1
+# The pin lives in rust-toolchain.toml. apt's rustc is older than it (1.85
+# on the orb image), so the toolchain comes from rustup. The proxies are
+# linked into /usr/local/bin, ahead of /usr/bin, so every shell's `cargo`
+# reads rust-toolchain.toml instead of finding apt's.
+min_minor=88
+toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+
+if [[ ! -x "${HOME}/.cargo/bin/rustup" ]]; then
+  step "install rustup" sh -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path'
+fi
+for bin in rustup cargo rustc; do
+  if [[ "$(readlink "/usr/local/bin/${bin}" 2>/dev/null)" != "${HOME}/.cargo/bin/${bin}" ]]; then
+    sudo ln -sf "${HOME}/.cargo/bin/${bin}" "/usr/local/bin/${bin}"
   fi
+done
+hash -r
+
+if rustup run "${toolchain}" rustc --version >/dev/null 2>&1; then
+  echo "==> rust ${toolchain} already installed"
+else
+  step "install rust ${toolchain}" rustup toolchain install "${toolchain}" --profile minimal
 fi
 
-if [[ "${need_rust}" -eq 1 ]]; then
-  step "install rustc and cargo" sudo apt-get install -y rustc cargo
-else
-  echo "==> rustc $(rustc --version | awk '{print $2}') already installed, skipping apt"
+rust_minor=$(rustc --version | sed -n 's/^rustc 1\.\([0-9][0-9]*\).*/\1/p')
+if [[ -z "${rust_minor}" || "${rust_minor}" -lt "${min_minor}" ]]; then
+  echo "rustc $(rustc --version) is older than the 1.${min_minor} pin in Cargo.toml" >&2
+  exit 1
 fi
 
 # cargo fetch --locked is a no-op when the registry already matches Cargo.lock,

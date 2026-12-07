@@ -1,0 +1,5 @@
+# The oldest Rust that builds Cargo.lock (the icu 2.4 crates under url need
+# 1.88). Keep this, `rust-version` in Cargo.toml, and CI on the same version.
+[toolchain]
+channel = "1.88.0"
+profile = "minimal"

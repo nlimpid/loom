@@ -20,7 +20,7 @@ On a Mac:
 curl -fsSL https://raw.githubusercontent.com/nlimpid/loom/main/install.sh | sh
 ```
 
-That puts `loom.app` in `/Applications` (or `~/Applications`) and links `loom` into `~/.local/bin`. Running it again reads `latest.json` from the newest GitHub release, checks the archive's SHA-256, and replaces the app when the version there is newer. The app does the same check when it opens, and from Check for Updates in the menu.
+That puts `loom.app` in `/Applications` (or `~/Applications`) and copies the daemon to `~/.local/bin/loom`. The command is the daemon, not the window. Running it again reads `latest.json` from the newest GitHub release, checks the archive's SHA-256, and replaces the app when the version there is newer. The app does the same check when it opens, and from Check for Updates in the menu.
 
 `LOOM_VERSION=0.0.1`, or `--version 0.0.1`, installs that release. `--check` says whether a newer one is out and installs nothing.
 

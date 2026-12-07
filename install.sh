@@ -2,7 +2,8 @@
 # loom installer: curl -fsSL https://raw.githubusercontent.com/nlimpid/loom/main/install.sh | sh
 #
 # macOS: puts loom.app in /Applications (~/Applications when that is not
-# writable) and links the loom command into ~/.local/bin.
+# writable) and copies the daemon to ~/.local/bin/loom. The app window is
+# not that command: running it from a shell makes macOS kill it.
 # Linux and Windows: the same app, from the archive nsh names for that
 # machine, into ~/.local/opt, with the command linked the same way.
 #
@@ -223,8 +224,39 @@ else
   legacy=1
 fi
 
+# The command a terminal runs. On a Mac that is the daemon the app ships,
+# not the window. A link to Contents/MacOS/loom is the window, and macOS
+# kills it when a shell starts it with arguments.
+place_command() {
+  case "$os" in
+    darwin)
+      app=
+      for dir in /Applications "$HOME/Applications"; do
+        [ -f "$dir/loom.app/Contents/Resources/nsh/assets/bin/loom" ] || continue
+        app=$dir/loom.app
+        break
+      done
+      [ -n "$app" ] || return 1
+      mkdir -p "$bin"
+      # A link here is the window. cp follows it and would overwrite the
+      # window, so the link goes first.
+      rm -f "$bin/loom"
+      cp "$app/Contents/Resources/nsh/assets/bin/loom" "$bin/loom"
+      chmod 755 "$bin/loom"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 have=$(installed_version || true)
 if [ -z "$requested" ] && [ -n "$have" ] && [ "$(newer "$version" "$have")" != 1 ]; then
+  # The app may already be current while the command still points at the
+  # window. That link is what a shell kills. Repair it without downloading.
+  if [ "$os" = darwin ]; then
+    place_command || die "could not put the loom command on PATH"
+  fi
   say "loom $have is current"
   [ -n "$check" ] && exit 0
   exit 0
@@ -284,7 +316,7 @@ case "$os" in
       die "could not replace $apps/loom.app"
     fi
     rm -rf "$apps/loom.app.old"
-    ln -sfn "$apps/loom.app/Contents/MacOS/loom" "$bin/loom"
+    place_command || die "the app shipped no loom command"
     say "installed $apps/loom.app"
     ;;
   linux|windows)

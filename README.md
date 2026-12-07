@@ -96,6 +96,7 @@ When a backend rejects a call (JSON-RPC `-32602` or `-32601`, or a result with `
 | `src/server.rs` | Streamable HTTP at `/mcp`, and the stdio adapter |
 | `src/pool.rs` | One connection per server, the cache, the schema bus |
 | `src/backend.rs` | stdio, Streamable HTTP, and SSE |
+| `src/schema_diff.rs` | What changed between two `inputSchema`s, and the wording for an argument a tool does not take |
 | `src/names.rs` | `<server>__<tool>`, the same rule magpie's hub uses |
 | `src/protocol.rs` | JSON-RPC and the MCP messages loom speaks |
 | `src/config.rs` | `loom.json` |

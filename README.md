@@ -1,5 +1,7 @@
 # loom
 
+<p align="center"><img src="assets/loom.svg" width="128" alt="loom"></p>
+
 A local MCP proxy. One daemon, one Streamable HTTP endpoint, many backends. When a backend changes a tool's input schema, every connected client is told.
 
 ```

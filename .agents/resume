@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Wake hook. Loom has no services to reconnect; setup already installed the toolchain.
+set -euo pipefail
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo is missing; .agents/setup did not run or the snapshot is incomplete" >&2
+  exit 1
+fi

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Prepare a loom orb: Rust toolchain and the locked crate cache.
+# Idempotent. A fresh orb installs; a restored snapshot should finish in seconds.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+step() {
+  local label=$1
+  shift
+  local start
+  start=$(date +%s)
+  echo "==> ${label}"
+  "$@"
+  echo "    ${label} took $(( $(date +%s) - start ))s"
+}
+
+need_rust=0
+if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+  need_rust=1
+else
+  rust_minor=$(rustc --version | sed -n 's/^rustc 1\.\([0-9][0-9]*\).*/\1/p')
+  if [[ -z "${rust_minor}" || "${rust_minor}" -lt 80 ]]; then
+    echo "rustc $(rustc --version) is older than the 1.80 pin in Cargo.toml" >&2
+    exit 1
+  fi
+fi
+
+if [[ "${need_rust}" -eq 1 ]]; then
+  step "install rustc and cargo" sudo apt-get install -y rustc cargo
+else
+  echo "==> rustc $(rustc --version | awk '{print $2}') already installed, skipping apt"
+fi
+
+# cargo fetch --locked is a no-op when the registry already matches Cargo.lock,
+# so a warm snapshot pays only the index check.
+step "fetch crates" cargo fetch --locked
+
+echo "==> setup done"

@@ -28,6 +28,15 @@ pub struct Config {
     /// How long a backend may take to answer one request.
     #[serde(default = "default_call_secs", rename = "callSecs")]
     pub call_secs: u64,
+    /// How long a cached `tools/list` is trusted without asking again. A
+    /// call to an older list is answered from it and starts a re-list in
+    /// the background.
+    #[serde(default = "default_revalidate_secs", rename = "revalidateSecs")]
+    pub revalidate_secs: u64,
+    /// How long a server whose list failed is left out of `tools/list`
+    /// before it is dialed again. A call still tries it.
+    #[serde(default = "default_retry_secs", rename = "retrySecs")]
+    pub retry_secs: u64,
     #[serde(default)]
     pub servers: Vec<ServerConfig>,
 }
@@ -44,6 +53,12 @@ fn default_idle_secs() -> u64 {
 fn default_call_secs() -> u64 {
     50
 }
+fn default_revalidate_secs() -> u64 {
+    30
+}
+fn default_retry_secs() -> u64 {
+    15
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -52,6 +67,8 @@ impl Default for Config {
             port: default_port(),
             idle_secs: default_idle_secs(),
             call_secs: default_call_secs(),
+            revalidate_secs: default_revalidate_secs(),
+            retry_secs: default_retry_secs(),
             servers: Vec::new(),
         }
     }

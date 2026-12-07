@@ -1,11 +1,16 @@
 //! The backend pool.
 //!
 //! One connection per enabled server, shared by every client. It starts on
-//! the first list or call and stops after `idleSecs` with nothing in
-//! flight. A schema change — the backend's own
-//! `notifications/tools/list_changed`, or a fresh `tools/list` whose
-//! fingerprint moved — drops the cache and is broadcast, so each connected
-//! client is told.
+//! the first call, or the first list of a server with nothing cached, and
+//! stops after `idleSecs` with nothing in flight or when its process exits.
+//!
+//! A cached `tools/list` is trusted while the connection that produced it
+//! is alive, the backend has not said `notifications/tools/list_changed`
+//! since, and it is younger than `revalidateSecs`. A list answers from the
+//! cache whenever there is one; a call re-lists first when the cache is not
+//! trusted, and in the background when it is only old. Every list lands in
+//! [`Pool::store_listed`], which compares fingerprints and broadcasts a
+//! change, so each connected client is told.
 //!
 //! This is the part of magpie's hub worth keeping: `backend.tools` caches
 //! until the server says otherwise, and `streamConn.read` treats
@@ -13,17 +18,18 @@
 //! (`internal/library/mcp_hub.go`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use tokio::task::JoinSet;
 
 use crate::backend::{next_generation, Connection, ListedTools, SchemaEvent};
 use crate::config::{self, Config, ServerConfig};
 use crate::names::{self, SEP};
-use crate::protocol::Tool;
+use crate::protocol::{RpcError, Tool};
 use crate::store::Store;
 
 /// Notices a slow client can miss before it has to list again. Missing one
@@ -34,7 +40,9 @@ const SCHEMA_BUS: usize = 64;
 #[derive(Debug, Clone)]
 pub struct SchemaNotice {
     pub server: String,
-    pub fingerprint: u64,
+    /// Hex SHA-256 of the server's sorted tool keys. Empty when the re-list
+    /// failed.
+    pub fingerprint: String,
     /// Router-facing tools after the change. Empty means "list again"; the
     /// client still gets `notifications/tools/list_changed`.
     pub tools: Vec<ExposedTool>,
@@ -48,20 +56,75 @@ pub struct ExposedTool {
     pub spec: Tool,
 }
 
+/// Why a list is wanted. A list answers from any cache and does not start a
+/// stopped server; a call needs the schema the running backend has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    List,
+    Call,
+}
+
 struct Slot {
     cfg: ServerConfig,
     conn: Option<Arc<Connection>>,
-    listed: Option<ListedTools>,
+    listed: Option<Listed>,
+    /// The list before the last change, and when the change was seen.
+    previous: Option<ListedTools>,
+    changed_at: Option<SystemTime>,
+    /// The last list failure, so a `tools/list` does not dial a failing
+    /// server again within `retrySecs`.
+    failed: Option<Failure>,
+    /// One re-list at a time per server.
+    relist: Arc<Mutex<()>>,
     busy: u32,
     /// When the slot last went idle. `None` while a call is in flight or
     /// the connection is already down.
     idle_since: Option<Instant>,
 }
 
+#[derive(Debug, Clone)]
+struct Listed {
+    tools: ListedTools,
+    /// When the `tools/list` that produced it was sent.
+    at: Instant,
+    /// The connection that produced it.
+    generation: u64,
+    /// Set by `notifications/tools/list_changed` until a list asked after
+    /// it lands.
+    stale: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+struct Failure {
+    at: Instant,
+    reason: String,
+}
+
+impl Slot {
+    /// The cache may be used without asking again: its connection is the
+    /// live one and the backend has not said its tools changed since.
+    fn trusted(&self) -> bool {
+        match (&self.conn, &self.listed) {
+            (Some(conn), Some(listed)) => {
+                !conn.is_closed() && listed.generation == conn.generation() && listed.stale.is_none()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A list this young is not asked for again to explain a rejected call.
+const EXPLAIN_MIN_AGE: Duration = Duration::from_secs(2);
+
 pub struct Pool {
+    /// The pool's own `Arc`, for work that outlives the caller: the
+    /// background re-list and the concurrent list in `list_report`.
+    me: Weak<Pool>,
     slots: RwLock<HashMap<String, Slot>>,
     idle: RwLock<Duration>,
     call_timeout: RwLock<Duration>,
+    revalidate: RwLock<Duration>,
+    retry: RwLock<Duration>,
     schema_tx: broadcast::Sender<SchemaNotice>,
     events: mpsc::Sender<SchemaEvent>,
     /// One refresh at a time per server. Linear rotates the refresh token,
@@ -82,10 +145,13 @@ impl Pool {
     pub async fn start_at(cfg: &Config, store_path: &std::path::Path) -> Arc<Self> {
         let (schema_tx, _) = broadcast::channel(SCHEMA_BUS);
         let (events, mut event_rx) = mpsc::channel::<SchemaEvent>(64);
-        let pool = Arc::new(Self {
+        let pool = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             slots: RwLock::new(HashMap::new()),
             idle: RwLock::new(Duration::from_secs(cfg.idle_secs.max(1))),
             call_timeout: RwLock::new(Duration::from_secs(cfg.call_secs.max(1))),
+            revalidate: RwLock::new(Duration::from_secs(cfg.revalidate_secs)),
+            retry: RwLock::new(Duration::from_secs(cfg.retry_secs)),
             schema_tx,
             events,
             refresh_locks: Mutex::new(HashMap::new()),
@@ -115,6 +181,8 @@ impl Pool {
     pub async fn apply_config(&self, cfg: &Config) {
         *self.idle.write().await = Duration::from_secs(cfg.idle_secs.max(1));
         *self.call_timeout.write().await = Duration::from_secs(cfg.call_secs.max(1));
+        *self.revalidate.write().await = Duration::from_secs(cfg.revalidate_secs);
+        *self.retry.write().await = Duration::from_secs(cfg.retry_secs);
 
         let mut old = self.slots.write().await;
         let mut next = HashMap::new();
@@ -145,27 +213,51 @@ impl Pool {
     }
 
     async fn on_backend_event(&self, ev: SchemaEvent) {
-        let SchemaEvent::Changed { server, .. } = ev;
-        tracing::info!(%server, "backend reported tools/list_changed");
-        {
-            let mut slots = self.slots.write().await;
-            if let Some(slot) = slots.get_mut(&server) {
-                slot.listed = None;
-            } else {
-                return;
+        match ev {
+            SchemaEvent::Closed { server, generation } => {
+                let conn = {
+                    let mut slots = self.slots.write().await;
+                    slots.get_mut(&server).and_then(|slot| {
+                        if slot.conn.as_ref().map(|c| c.generation()) != Some(generation) {
+                            return None;
+                        }
+                        slot.idle_since = None;
+                        slot.conn.take()
+                    })
+                };
+                // Keep `listed`: a list still answers from it, and the next
+                // call dials again and checks it against the new process.
+                if let Some(conn) = conn {
+                    tracing::info!(%server, "backend exited; the next call starts it again");
+                    conn.shutdown().await;
+                }
             }
-        }
-        // Re-list so the notice carries the new schemas. A failure still
-        // notifies: clients list again, and a server that can't be reached
-        // is simply absent from that list.
-        match self.tools_of(&server).await {
-            Ok(listed) => self.broadcast_server(&server, &listed),
-            Err(e) => {
-                tracing::warn!(%server, "re-list after list_changed failed: {e}");
-                let _ = self.schema_tx.send(SchemaNotice {
-                    server,
-                    fingerprint: 0,
-                    tools: Vec::new(),
+            SchemaEvent::Changed { server, generation } => {
+                let now = Instant::now();
+                {
+                    let mut slots = self.slots.write().await;
+                    let Some(slot) = slots.get_mut(&server) else { return };
+                    if slot.conn.as_ref().map(|c| c.generation()) != Some(generation) {
+                        return;
+                    }
+                    if let Some(listed) = slot.listed.as_mut() {
+                        listed.stale = Some(now);
+                    }
+                }
+                tracing::info!(%server, "backend reported tools/list_changed");
+                // Re-list so the notice carries the new schemas. A failure
+                // still notifies: clients list again, and a server that
+                // can't be reached is simply absent from that list.
+                let Some(pool) = self.me.upgrade() else { return };
+                tokio::spawn(async move {
+                    if let Err(e) = pool.relist_held(&server, Some(now)).await {
+                        tracing::warn!(%server, "re-list after list_changed failed: {e}");
+                        let _ = pool.schema_tx.send(SchemaNotice {
+                            server,
+                            fingerprint: String::new(),
+                            tools: Vec::new(),
+                        });
+                    }
                 });
             }
         }
@@ -174,7 +266,7 @@ impl Pool {
     fn broadcast_server(&self, server: &str, listed: &ListedTools) {
         let _ = self.schema_tx.send(SchemaNotice {
             server: server.to_string(),
-            fingerprint: listed.fingerprint,
+            fingerprint: listed.fingerprint.clone(),
             tools: expose(server, listed),
         });
     }
@@ -210,7 +302,7 @@ impl Pool {
         {
             let slots = self.slots.read().await;
             let slot = slots.get(name).ok_or_else(|| anyhow!("no server {name}"))?;
-            if let Some(conn) = &slot.conn {
+            if let Some(conn) = slot.conn.as_ref().filter(|c| !c.is_closed()) {
                 return Ok(conn.clone());
             }
         }
@@ -258,23 +350,28 @@ impl Pool {
         self.store_conn(name, conn).await
     }
 
+    /// Keep `listed`. Its generation no longer matches, so it is not
+    /// trusted: a list still answers from it, and a call re-lists on the
+    /// new connection, which is where a restart's schema change is seen.
     async fn store_conn(&self, name: &str, conn: Arc<Connection>) -> Result<Arc<Connection>> {
-        let existing = {
+        let (existing, exited) = {
             let mut slots = self.slots.write().await;
             let Some(slot) = slots.get_mut(name) else {
                 drop(slots);
                 conn.shutdown().await;
                 return Err(anyhow!("server {name} was removed"));
             };
-            if let Some(existing) = &slot.conn {
-                Some(existing.clone())
-            } else {
-                slot.conn = Some(conn.clone());
-                slot.listed = None;
-                slot.idle_since = None;
-                None
+            match &slot.conn {
+                Some(existing) if !existing.is_closed() => (Some(existing.clone()), None),
+                _ => {
+                    slot.idle_since = None;
+                    (None, slot.conn.replace(conn.clone()))
+                }
             }
         };
+        if let Some(exited) = exited {
+            exited.shutdown().await;
+        }
         if let Some(existing) = existing {
             conn.shutdown().await;
             return Ok(existing);
@@ -359,47 +456,171 @@ impl Pool {
     async fn drop_conn(&self, name: &str) {
         let conn = {
             let mut slots = self.slots.write().await;
-            slots.get_mut(name).and_then(|slot| {
-                slot.listed = None;
-                slot.conn.take()
-            })
+            slots.get_mut(name).and_then(|slot| slot.conn.take())
         };
         if let Some(conn) = conn {
             conn.shutdown().await;
         }
     }
 
-    async fn tools_of(&self, name: &str) -> Result<ListedTools> {
+    /// The server's tools, from the cache when `need` allows it.
+    async fn tools_of(&self, name: &str, need: Need) -> Result<ListedTools> {
+        Ok(self.lookup(name, need).await?.tools)
+    }
+
+    async fn lookup(&self, name: &str, need: Need) -> Result<Listed> {
+        enum Next {
+            Cached(Listed),
+            /// Answer from the cache and re-list behind it.
+            Revalidate(Listed),
+            /// Re-list unless a list newer than this lands first.
+            Relist(Option<Instant>),
+            Skip(String),
+        }
+        let revalidate = *self.revalidate.read().await;
+        let retry = *self.retry.read().await;
+        let next = {
+            let slots = self.slots.read().await;
+            let slot = slots.get(name).ok_or_else(|| anyhow!("no server {name}"))?;
+            match &slot.listed {
+                Some(listed) if listed.stale.is_some() => Next::Relist(listed.stale),
+                Some(listed) if slot.trusted() => {
+                    if need == Need::List || listed.at.elapsed() < revalidate {
+                        Next::Cached(listed.clone())
+                    } else {
+                        Next::Revalidate(listed.clone())
+                    }
+                }
+                Some(listed) => match need {
+                    Need::List => Next::Cached(listed.clone()),
+                    Need::Call => Next::Relist(Some(listed.at)),
+                },
+                None => match (&slot.failed, need) {
+                    (Some(failed), Need::List) if failed.at.elapsed() < retry => {
+                        Next::Skip(failed.reason.clone())
+                    }
+                    _ => Next::Relist(None),
+                },
+            }
+        };
+        match next {
+            Next::Cached(listed) => Ok(listed),
+            Next::Revalidate(listed) => {
+                if let Some(pool) = self.me.upgrade() {
+                    let name = name.to_string();
+                    let after = listed.at;
+                    tokio::spawn(async move {
+                        if let Err(e) = pool.relist_held(&name, Some(after)).await {
+                            tracing::warn!(server = %name, "background re-list failed: {e}");
+                        }
+                    });
+                }
+                Ok(listed)
+            }
+            Next::Relist(after) => self.relist(name, after).await,
+            Next::Skip(reason) => Err(anyhow!(reason)),
+        }
+    }
+
+    /// [`Self::relist`] counted as work in flight, so the idle sweep does
+    /// not stop the connection mid-list.
+    async fn relist_held(&self, name: &str, after: Option<Instant>) -> Result<Listed> {
+        self.with_server(name, |_, _| async move { self.relist(name, after).await }).await
+    }
+
+    /// Ask the backend for its tools, one re-list at a time per server. A
+    /// caller that waited behind another re-list takes that one's answer
+    /// when it was asked after `after`, the list this caller found wanting.
+    async fn relist(&self, name: &str, after: Option<Instant>) -> Result<Listed> {
+        let lock = {
+            let slots = self.slots.read().await;
+            slots.get(name).ok_or_else(|| anyhow!("no server {name}"))?.relist.clone()
+        };
+        let _held = lock.lock().await;
         {
             let slots = self.slots.read().await;
-            if let Some(slot) = slots.get(name) {
-                if let Some(listed) = &slot.listed {
+            let slot = slots.get(name).ok_or_else(|| anyhow!("no server {name}"))?;
+            if let Some(listed) = slot.listed.as_ref().filter(|_| slot.trusted()) {
+                if after.map_or(true, |after| listed.at > after) {
                     return Ok(listed.clone());
                 }
-            } else {
-                return Err(anyhow!("no server {name}"));
             }
         }
-        let conn = self.connect(name).await?;
         let timeout = *self.call_timeout.read().await;
-        let listed = match conn.list_tools(timeout).await {
-            Err(e) if stale_token(&e) => {
-                if self.refresh_after_rejection(name).await.is_err() {
-                    return Err(e);
+        let asked = Instant::now();
+        let result = async {
+            let conn = self.connect(name).await?;
+            match conn.list_tools(timeout).await {
+                Err(e) if stale_token(&e) => {
+                    if self.refresh_after_rejection(name).await.is_err() {
+                        return Err(e);
+                    }
+                    let conn = self.connect(name).await?;
+                    Ok((conn.list_tools(timeout).await?, conn.generation()))
                 }
-                let conn = self.connect(name).await?;
-                conn.list_tools(timeout).await?
+                Err(e) => Err(e),
+                Ok(listed) => Ok((listed, conn.generation())),
             }
-            other => other?,
-        };
-        let mut slots = self.slots.write().await;
-        if let Some(slot) = slots.get_mut(name) {
+        }
+        .await;
+        match result {
+            Ok((tools, generation)) => Ok(self.store_listed(name, tools, generation, asked).await),
+            Err(e) => {
+                let mut slots = self.slots.write().await;
+                if let Some(slot) = slots.get_mut(name) {
+                    slot.failed = Some(Failure { at: Instant::now(), reason: e.to_string() });
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The one place a list is stored. A fingerprint that moved keeps the
+    /// old list as `previous` and tells every client; the same fingerprint
+    /// only marks the cache fresh.
+    async fn store_listed(&self, name: &str, new: ListedTools, generation: u64, asked: Instant) -> Listed {
+        let mut listed = Listed { tools: new, at: asked, generation, stale: None };
+        let changed = {
+            let mut slots = self.slots.write().await;
+            let Some(slot) = slots.get_mut(name) else { return listed };
+            let old = slot.listed.take();
+            // A list_changed that arrived after this list was asked for
+            // still stands.
+            listed.stale = old.as_ref().and_then(|o| o.stale).filter(|at| *at > asked);
+            let changed = match old {
+                Some(old) if old.tools.fingerprint != listed.tools.fingerprint => {
+                    slot.previous = Some(old.tools);
+                    slot.changed_at = Some(SystemTime::now());
+                    true
+                }
+                _ => false,
+            };
             slot.listed = Some(listed.clone());
+            slot.failed = None;
             if slot.busy == 0 {
                 slot.idle_since = Some(Instant::now());
             }
+            changed
+        };
+        if changed {
+            tracing::info!(server = %name, "tools/list changed");
+            self.broadcast_server(name, &listed.tools);
         }
-        Ok(listed)
+        listed
+    }
+
+    /// The list before the server's last schema change, and when loom saw
+    /// the change.
+    pub async fn previous(&self, server: &str) -> Option<(ListedTools, SystemTime)> {
+        let slots = self.slots.read().await;
+        let slot = slots.get(server)?;
+        Some((slot.previous.clone()?, slot.changed_at?))
+    }
+
+    /// One tool of one server, for a caller that names both.
+    pub async fn tool(&self, server: &str, tool: &str, need: Need) -> Result<Option<ExposedTool>> {
+        let listed = self.tools_of(server, need).await?;
+        Ok(expose(server, &listed).into_iter().find(|t| t.tool == tool))
     }
 
     /// Every enabled server's tools, as the client should see them.
@@ -414,11 +635,27 @@ impl Pool {
     /// error the backend returned. A token-requiring server that got no
     /// header, or the wrong one, is here rather than silently absent.
     pub async fn list_report(&self) -> (Vec<ExposedTool>, Vec<(String, String)>) {
-        let names = self.server_names().await;
+        // Concurrently, so one slow server does not hold the others.
+        let pool = self.me.upgrade().expect("the pool lives in an Arc");
+        let mut set = JoinSet::new();
+        for name in self.server_names().await {
+            let pool = pool.clone();
+            set.spawn(async move {
+                let listed = pool.tools_of(&name, Need::List).await;
+                (name, listed)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(result) = joined {
+                results.push(result);
+            }
+        }
+        results.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = Vec::new();
         let mut failed = Vec::new();
-        for name in names {
-            match self.tools_of(&name).await {
+        for (name, listed) in results {
+            match listed {
                 Ok(listed) => out.extend(expose(&name, &listed)),
                 Err(e) => {
                     tracing::warn!(server = %name, "tools/list failed: {e}");
@@ -439,12 +676,55 @@ impl Pool {
         let (server, tool) = self.resolve(router_name).await.ok_or_else(|| {
             anyhow!("unknown tool {router_name}: no enabled server lists it")
         })?;
-        self.with_server(&server, |conn, timeout| {
-            let tool = tool.clone();
-            let arguments = arguments.clone();
-            async move { conn.call_tool(&tool, arguments, timeout).await }
+        self.with_server(&server, |_, timeout| {
+            let (server, tool, arguments) = (server.clone(), tool.clone(), arguments.clone());
+            async move { self.call_checked(&server, &tool, arguments, timeout).await }
         })
         .await
+    }
+
+    /// A call against the schema the backend has now. An untrusted list is
+    /// re-listed first. When the backend rejects the call and the list it
+    /// was made against was not re-listed for it, re-list once; if the
+    /// tool's key moved, the change rides along in `_meta["loom/schema"]`.
+    /// The call is never sent again.
+    async fn call_checked(&self, server: &str, tool: &str, arguments: Value, timeout: Duration) -> Result<Value> {
+        let started = Instant::now();
+        // A list that fails does not stop the call: the backend is the
+        // judge of its own arguments, and the call may still go through.
+        let used = match self.lookup(server, Need::Call).await {
+            Ok(used) => Some(used),
+            Err(e) => {
+                tracing::warn!(%server, "tools/list before the call failed: {e}");
+                None
+            }
+        };
+        let conn = self.connect(server).await?;
+        let outcome = conn.call_tool(tool, arguments, timeout).await;
+        let Some(used) = used else { return outcome };
+        if !rejected(&outcome) || used.at >= started || used.at.elapsed() < EXPLAIN_MIN_AGE {
+            return outcome;
+        }
+        let Ok(fresh) = self.relist(server, Some(used.at)).await else { return outcome };
+        let before = used.tools.tools.iter().find(|t| t.name == tool);
+        let after = fresh.tools.tools.iter().find(|t| t.name == tool);
+        if before.map(Tool::key) == after.map(Tool::key) {
+            return outcome;
+        }
+        let changed_at = {
+            let slots = self.slots.read().await;
+            slots.get(server).and_then(|s| s.changed_at)
+        };
+        let note = json!({
+            "server": server,
+            "tool": tool,
+            "before": before,
+            "after": after,
+            "changedAt": changed_at
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+        });
+        Ok(with_schema_note(outcome, note))
     }
 
     async fn with_server<F, Fut, T>(&self, name: &str, mut f: F) -> Result<T>
@@ -493,7 +773,7 @@ impl Pool {
             for name in &names {
                 let Some(slot) = slots.get(name) else { continue };
                 let Some(listed) = &slot.listed else { continue };
-                if let Some(t) = listed.tools.iter().find(|t| names::router_name(name, &t.name) == router_name) {
+                if let Some(t) = listed.tools.tools.iter().find(|t| names::router_name(name, &t.name) == router_name) {
                     return Some((name.clone(), t.name.clone()));
                 }
             }
@@ -506,7 +786,7 @@ impl Pool {
             return Some((server.to_string(), tool));
         }
         for name in names {
-            if let Ok(listed) = self.tools_of(&name).await {
+            if let Ok(listed) = self.tools_of(&name, Need::List).await {
                 if let Some(t) = listed.tools.iter().find(|t| names::router_name(&name, &t.name) == router_name) {
                     return Some((name, t.name.clone()));
                 }
@@ -547,6 +827,10 @@ fn fresh_slot(cfg: ServerConfig) -> Slot {
         cfg,
         conn: None,
         listed: None,
+        previous: None,
+        changed_at: None,
+        failed: None,
+        relist: Arc::new(Mutex::new(())),
         busy: 0,
         idle_since: None,
     }
@@ -572,6 +856,33 @@ fn stale_token(err: &anyhow::Error) -> bool {
         return false;
     }
     text.contains("invalid_token") || !text.contains('(')
+}
+
+/// The backend refused the call: a JSON-RPC invalid params or unknown
+/// method, or a tool result with `isError`.
+fn rejected(outcome: &Result<Value>) -> bool {
+    match outcome {
+        Ok(result) => result.get("isError").and_then(Value::as_bool) == Some(true),
+        Err(e) => e
+            .downcast_ref::<RpcError>()
+            .is_some_and(|rpc| rpc.code == -32602 || rpc.code == -32601),
+    }
+}
+
+/// The rejection as a tool result with the schema change in `_meta`. An
+/// error becomes the tool error the client would have seen anyway.
+fn with_schema_note(outcome: Result<Value>, note: Value) -> Value {
+    let mut result = match outcome {
+        Ok(result) => result,
+        Err(e) => crate::protocol::tool_result_text(&e.to_string(), true),
+    };
+    if let Some(obj) = result.as_object_mut() {
+        let meta = obj.entry("_meta").or_insert_with(|| json!({}));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert("loom/schema".into(), note);
+        }
+    }
+    result
 }
 
 fn expose(server: &str, listed: &ListedTools) -> Vec<ExposedTool> {

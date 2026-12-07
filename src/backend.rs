@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,15 +36,19 @@ fn next_id() -> Value {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaEvent {
-    /// The backend said its tools changed, or a fresh list differs.
-    Changed { server: String, fingerprint: u64 },
+    /// The backend sent `notifications/tools/list_changed`.
+    Changed { server: String, generation: u64 },
+    /// The backend's process exited. The pool drops the connection when
+    /// `generation` is still the one it holds, so the next call dials again.
+    Closed { server: String, generation: u64 },
 }
 
-/// What a backend listed, plus a fingerprint of names and input schemas.
+/// What a backend listed, plus a fingerprint of the sorted per-tool keys,
+/// so the order a server lists its tools in is not a change.
 #[derive(Debug, Clone)]
 pub struct ListedTools {
     pub tools: Vec<Tool>,
-    pub fingerprint: u64,
+    pub fingerprint: String,
 }
 
 impl ListedTools {
@@ -54,13 +58,11 @@ impl ListedTools {
     }
 }
 
-pub fn fingerprint_of(tools: &[Tool]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for t in tools {
-        t.fingerprint().hash(&mut h);
-    }
-    h.finish()
+pub fn fingerprint_of(tools: &[Tool]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut keys: Vec<String> = tools.iter().map(Tool::key).collect();
+    keys.sort();
+    crate::protocol::hex(&Sha256::digest(keys.join("\n").as_bytes()))
 }
 
 enum Pending {
@@ -71,17 +73,18 @@ struct ConnInner {
     send: mpsc::Sender<Vec<u8>>,
     pending: Mutex<HashMap<String, Pending>>,
     child: Mutex<Option<Child>>,
+    /// Set when the stdio process exits, before its pending requests are
+    /// failed, so a request sent after that fails at once instead of
+    /// waiting out its timeout.
+    closed: AtomicBool,
 }
 
-/// A live session with one backend. `changed` and `generation` are held so a
-/// connection can be told apart from the one that replaced it; the reader
-/// tasks send on the channel they were given at dial time.
+/// A live session with one backend. `generation` tells a connection apart
+/// from the one that replaced it: the reader tasks tag their events with
+/// it, and the pool ignores an event from a connection it no longer holds.
 pub struct Connection {
     server: String,
     inner: Arc<ConnInner>,
-    #[allow(dead_code)]
-    changed: mpsc::Sender<SchemaEvent>,
-    #[allow(dead_code)]
     generation: u64,
 }
 
@@ -98,6 +101,15 @@ impl Connection {
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The process behind this connection has exited.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
     pub async fn request(&self, method: &str, params: Option<Value>, timeout: Duration) -> Result<Value> {
         let id = next_id();
         let msg = Message::request(id.clone(), method, params);
@@ -106,6 +118,10 @@ impl Connection {
         {
             let mut pending = self.inner.pending.lock().await;
             pending.insert(id_key(&id), Pending::Wait(tx));
+            if self.is_closed() {
+                pending.remove(&id_key(&id));
+                return Err(anyhow!("{}: process exited", self.server));
+            }
         }
         self.inner
             .send
@@ -121,8 +137,12 @@ impl Connection {
         // it as a closed connection would hide the status the refresh
         // decision is made on.
         let reply = reply.map_err(|e| anyhow!(e.to_string()))?;
-        if let Some(err) = reply.error {
-            return Err(anyhow!("{}: {method}: {} ({})", self.server, err.message, err.code));
+        // The backend's own error, kept as an `RpcError` so the pool can
+        // read its code. The text is the same as before: server, method,
+        // message, code.
+        if let Some(mut err) = reply.error {
+            err.message = format!("{}: {method}: {}", self.server, err.message);
+            return Err(err.into());
         }
         Ok(reply.result.unwrap_or(Value::Null))
     }
@@ -223,16 +243,16 @@ async fn dial_stdio(
         send: tx,
         pending: Mutex::new(HashMap::new()),
         child: Mutex::new(Some(child)),
+        closed: AtomicBool::new(false),
     });
     let conn = Connection {
         server: cfg.name.clone(),
         inner: inner.clone(),
-        changed: changed.clone(),
         generation,
     };
 
     spawn_writer(cfg.name.clone(), stdin, rx);
-    spawn_stdio_reader(cfg.name.clone(), stdout, inner.clone(), changed);
+    spawn_stdio_reader(cfg.name.clone(), stdout, inner.clone(), changed, generation);
     if let Some(stderr) = stderr {
         let name = cfg.name.clone();
         tokio::spawn(async move {
@@ -264,6 +284,7 @@ fn spawn_stdio_reader(
     stdout: tokio::process::ChildStdout,
     inner: Arc<ConnInner>,
     changed: mpsc::Sender<SchemaEvent>,
+    generation: u64,
 ) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
@@ -274,7 +295,7 @@ fn spawn_stdio_reader(
                         continue;
                     }
                     match serde_json::from_str::<Message>(&line) {
-                        Ok(msg) => handle_incoming(&name, msg, &inner, &changed).await,
+                        Ok(msg) => handle_incoming(&name, msg, &inner, &changed, generation).await,
                         Err(_) => {
                             // A server logging on stdout. Agents skip that line too.
                             tracing::debug!(server = %name, "non-json stdout: {line}");
@@ -282,7 +303,9 @@ fn spawn_stdio_reader(
                     }
                 }
                 Ok(None) | Err(_) => {
+                    inner.closed.store(true, Ordering::SeqCst);
                     fail_pending(&inner, anyhow!("{name}: process exited")).await;
+                    let _ = changed.send(SchemaEvent::Closed { server: name.clone(), generation }).await;
                     break;
                 }
             }
@@ -290,7 +313,13 @@ fn spawn_stdio_reader(
     });
 }
 
-async fn handle_incoming(name: &str, msg: Message, inner: &ConnInner, changed: &mpsc::Sender<SchemaEvent>) {
+async fn handle_incoming(
+    name: &str,
+    msg: Message,
+    inner: &ConnInner,
+    changed: &mpsc::Sender<SchemaEvent>,
+    generation: u64,
+) {
     if msg.is_response() {
         if let Some(id) = &msg.id {
             let pending = inner.pending.lock().await.remove(&id_key(id));
@@ -303,7 +332,7 @@ async fn handle_incoming(name: &str, msg: Message, inner: &ConnInner, changed: &
     let method = msg.method.as_deref().unwrap_or("");
     if method == "notifications/tools/list_changed" {
         let _ = changed
-            .send(SchemaEvent::Changed { server: name.to_string(), fingerprint: 0 })
+            .send(SchemaEvent::Changed { server: name.to_string(), generation })
             .await;
         return;
     }
@@ -341,6 +370,7 @@ async fn dial_http(
         send: tx,
         pending: Mutex::new(HashMap::new()),
         child: Mutex::new(None),
+        closed: AtomicBool::new(false),
     });
     let session = Arc::new(Mutex::new(None::<String>));
     let endpoint = url.clone();
@@ -354,20 +384,29 @@ async fn dial_http(
             match http_post(&endpoint, &headers, &session, &bytes).await {
                 Ok(HttpReply::Json(text)) => {
                     if let Ok(msg) = serde_json::from_str::<Message>(&text) {
-                        handle_incoming(&name, msg, &reader_inner, &reader_changed).await;
+                        handle_incoming(&name, msg, &reader_inner, &reader_changed, generation).await;
                     }
                 }
                 Ok(HttpReply::Sse(events)) => {
                     for text in events {
                         if let Ok(msg) = serde_json::from_str::<Message>(&text) {
-                            handle_incoming(&name, msg, &reader_inner, &reader_changed).await;
+                            handle_incoming(&name, msg, &reader_inner, &reader_changed, generation).await;
                         }
                     }
                 }
+                // Fail the request this POST carried and keep the loop: each
+                // POST is its own exchange, so one refused or dropped POST
+                // says nothing about the next. A notification has no one
+                // waiting on it.
                 Err(e) => {
                     tracing::warn!(server = %name, "http post: {e}");
-                    fail_pending(&reader_inner, e).await;
-                    break;
+                    let id = serde_json::from_slice::<Message>(&bytes).ok().and_then(|m| m.id);
+                    if let Some(id) = id {
+                        let waiting = reader_inner.pending.lock().await.remove(&id_key(&id));
+                        if let Some(Pending::Wait(tx)) = waiting {
+                            let _ = tx.send(Err(e));
+                        }
+                    }
                 }
             }
         }
@@ -376,7 +415,6 @@ async fn dial_http(
     Ok(Connection {
         server: cfg.name.clone(),
         inner,
-        changed,
         generation,
     })
 }
@@ -621,7 +659,7 @@ async fn dial_sse(
                     let text = String::from_utf8_lossy(&buf);
                     if text.contains("notifications/tools/list_changed") {
                         let _ = changed_bg
-                            .send(SchemaEvent::Changed { server: name.clone(), fingerprint: 0 })
+                            .send(SchemaEvent::Changed { server: name.clone(), generation })
                             .await;
                         buf.clear();
                     }
@@ -687,6 +725,22 @@ mod tests {
         let events = parse_sse(body);
         assert_eq!(events.len(), 2);
         assert!(events[1].contains("list_changed"));
+    }
+
+    #[test]
+    fn list_order_does_not_move_the_fingerprint() {
+        let tool = |name: &str| Tool {
+            name: name.into(),
+            title: None,
+            description: None,
+            input_schema: Some(json!({"type": "object"})),
+            output_schema: None,
+            annotations: None,
+            meta: None,
+        };
+        let a = ListedTools::from_tools(vec![tool("a"), tool("b")]);
+        let b = ListedTools::from_tools(vec![tool("b"), tool("a")]);
+        assert_eq!(a.fingerprint, b.fingerprint);
     }
 
     #[test]

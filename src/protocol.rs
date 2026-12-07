@@ -73,6 +73,16 @@ pub struct RpcError {
     pub data: Option<Value>,
 }
 
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+/// So a backend's JSON-RPC error survives `anyhow` and the pool can read
+/// its code back with `downcast_ref`.
+impl std::error::Error for RpcError {}
+
 impl RpcError {
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         Self { code, message: message.into(), data: None }
@@ -125,18 +135,24 @@ pub struct Tool {
 
 impl Tool {
     /// The identity a client uses to decide whether its cached schema is
-    /// still the one the server will accept.
-    pub fn fingerprint(&self) -> String {
-        let schema = self.input_schema.clone().unwrap_or(Value::Null);
-        let output = self.output_schema.clone().unwrap_or(Value::Null);
-        format!(
-            "{}|{}|{}|{}",
+    /// still the one the server will accept: SHA-256, in hex, of the name,
+    /// description, input schema and output schema. serde_json is built
+    /// without `preserve_order`, so objects serialize with sorted keys and
+    /// two schemas that differ only in key order share a key.
+    pub fn key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let canonical = json!([
             self.name,
-            self.description.as_deref().unwrap_or(""),
-            schema,
-            output
-        )
+            self.description,
+            self.input_schema,
+            self.output_schema,
+        ]);
+        hex(&Sha256::digest(canonical.to_string().as_bytes()))
     }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `tools/list` result, one page.
@@ -180,7 +196,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fingerprint_changes_when_schema_changes() {
+    fn key_changes_when_schema_changes() {
         let a = Tool {
             name: "search".into(),
             title: None,
@@ -192,8 +208,21 @@ mod tests {
         };
         let mut b = a.clone();
         b.input_schema = Some(json!({"type": "object", "properties": {"q": {"type": "string"}, "limit": {"type": "integer"}}}));
-        assert_ne!(a.fingerprint(), b.fingerprint());
-        assert_eq!(a.fingerprint(), a.clone().fingerprint());
+        assert_ne!(a.key(), b.key());
+        assert_eq!(a.key(), a.clone().key());
+    }
+
+    #[test]
+    fn two_schemas_that_differ_only_in_key_order_share_a_key() {
+        let a: Tool = serde_json::from_str(
+            r#"{"name":"search","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer"}}}}"#,
+        )
+        .unwrap();
+        let b: Tool = serde_json::from_str(
+            r#"{"inputSchema":{"properties":{"limit":{"type":"integer"},"q":{"type":"string"}},"type":"object"},"name":"search"}"#,
+        )
+        .unwrap();
+        assert_eq!(a.key(), b.key());
     }
 
     #[test]

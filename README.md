@@ -59,7 +59,7 @@ Servers live in `~/.config/loom/loom.json` (`$LOOM_HOME` or `$XDG_CONFIG_HOME/lo
 | `loom status` | Where it listens, which servers are on, and whether each is signed in |
 | `loom reload` | Ask a running daemon to re-read `loom.json` |
 
-A stdio server is started on the first list or call and stopped after `idleSecs` (600) with nothing in flight. The tools it listed are kept, so a later list does not start it again; the next call does. A server that died is started again on that call.
+A stdio server is started on the first list or call and stopped after `idleSecs` (600) with nothing in flight. The tools it listed are kept, so a later list does not start it again; the next call does. A server whose process exits is dropped at once and started again on the next call, which lists it first. A server whose list failed is left out of `tools/list` for `retrySecs` (15) instead of being dialed for every list; a call still tries it.
 
 ## Dynamic schemas
 
@@ -67,10 +67,16 @@ A stdio server is started on the first list or call and stopped after `idleSecs`
 
 A backend changes its tools in either of two ways, and both are forwarded:
 
-- It sends `notifications/tools/list_changed`. Loom drops that server's cached list, asks again, and sends the same notification to every client that has initialized. A client holding the SSE stream (`GET /mcp`) receives it as an event. A client that only POSTs learns on its next `tools/list`, which is no longer the cached one.
-- It says nothing, but the next `tools/list` differs. The cache is replaced. A call to a tool that was not in the client's last list still resolves: `<server>__<tool>` is enough, so a tool that appeared in the change can be called before the client has listed again.
+- It sends `notifications/tools/list_changed`. Loom marks that server's cached list stale, asks again, and sends the same notification to every client that has initialized. Lists and calls that arrive meanwhile wait for that answer. A client holding the SSE stream (`GET /mcp`) receives it as an event. A client that only POSTs learns on its next `tools/list`.
+- It says nothing, but the next `tools/list` differs. Loom finds out because it asks again: a call made against a list older than `revalidateSecs` (30) is answered from that list and re-lists behind it, and the first call after a server restarts lists the new process before the call reaches it. A list that differs replaces the cache, the old one is kept as the previous list, and every client is told, the same as for the notification. A call to a tool that was not in the client's last list still resolves: `<server>__<tool>` is enough, so a tool that appeared in the change can be called before the client has listed again.
 
-`tools/call` of an unknown name comes back as an MCP tool error, not a transport error, naming the tool. A backend that cannot be reached is left out of `tools/list`, not failed as a whole.
+Re-listing is driven by calls, never by a timer, so a stopped server is not woken to be polled. A `tools/list` from a client answers from the cache whenever there is one. Two callers that need the same re-list share it.
+
+A change is a change in a tool's name, description, `inputSchema` or `outputSchema`. Each tool's key is a SHA-256 of those, with object keys sorted, and a server's fingerprint is a hash of its sorted tool keys, so key order and list order are not changes.
+
+When a backend rejects a call (JSON-RPC `-32602` or `-32601`, or a result with `isError: true`) and the list loom held was not just asked for, loom lists once more. If the tool's key moved, the result carries `_meta["loom/schema"]` with the tool as it was (`before`), as it is now (`after`), and when loom saw the change (`changedAt`, Unix seconds). The call is not sent again.
+
+`tools/call` of an unknown name comes back as an MCP tool error, not a transport error, naming the tool. A backend that cannot be reached is left out of `tools/list`, not failed as a whole. Servers are listed at the same time, so one slow server does not hold the others.
 
 ## What it does not do
 
@@ -97,7 +103,7 @@ A backend changes its tools in either of two ways, and both are forwarded:
 cargo test
 ```
 
-`tests/schema_change.rs` starts a backend that grows a tool's `inputSchema` and sends `notifications/tools/list_changed`. The pool's notice carries the grown schema, and the next `tools/list` is that schema, not the one from before the call. `tests/http_roundtrip.rs` does `initialize`, `tools/list` and `tools/call` over HTTP. Both of those backends are a Python script in the test, which is enough to pin the protocol but not a server anyone else runs.
+`tests/schema_change.rs` starts a backend that grows a tool's `inputSchema` and sends `notifications/tools/list_changed`. The pool's notice carries the grown schema, and the next `tools/list` is that schema, not the one from before the call. `tests/freshness.rs` covers when the cache is trusted: a silent change is found after `revalidateSecs`, a list does not start a stopped server, a crashed backend is started and listed again on the next call, a failing server is not dialed again within `retrySecs`, concurrent calls share one re-list, and a rejected call carries the schema change. `tests/http_roundtrip.rs` does `initialize`, `tools/list` and `tools/call` over HTTP. Those backends are each a Python script in the test, which is enough to pin the protocol but not a server anyone else runs.
 
 `tests/everything_server.rs` is the check against a server other people run: [`@modelcontextprotocol/server-everything`](https://github.com/modelcontextprotocol/servers/tree/main/src/everything), the reference server the MCP project publishes, at `2.4.1`. It needs no token. The test lists its tools as `everything__echo`, calls `echo`, and waits for the `notifications/tools/list_changed` that its `trigger-list-changed` tool sends. It is skipped unless the package is installed, so a checkout with no Node still passes `cargo test`:
 

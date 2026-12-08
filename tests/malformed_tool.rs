@@ -28,13 +28,16 @@ fn stand_in(tools: Arc<Mutex<Value>>) -> String {
                     };
                     buf.extend_from_slice(&tmp[..n]);
                     loop {
-                        let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { break };
+                        let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            break;
+                        };
                         let head = String::from_utf8_lossy(&buf[..split]).into_owned();
                         let len: usize = head
                             .lines()
                             .find_map(|l| {
                                 let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())?
                             })
                             .unwrap_or(0);
                         let start = split + 4;
@@ -54,7 +57,9 @@ fn stand_in(tools: Arc<Mutex<Value>>) -> String {
 
 fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, tools: &Mutex<Value>) {
     if head.starts_with("GET") {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
         return;
     }
     let msg: Value = serde_json::from_str(body).unwrap_or(json!({}));
@@ -70,7 +75,8 @@ fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, tools: &Mute
         _ => json!({}),
     };
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let payload = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
+    let payload =
+        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
         payload.len()
@@ -86,7 +92,11 @@ fn config(url: &str) -> loom::config::Config {
     server.url = Some(url.into());
     // revalidateSecs at 0: the call's list is not trusted, so it asks again
     // and that is where the malformed page is seen.
-    loom::config::Config { servers: vec![server], revalidate_secs: 0, ..loom::config::Config::default() }
+    loom::config::Config {
+        servers: vec![server],
+        revalidate_secs: 0,
+        ..loom::config::Config::default()
+    }
 }
 
 #[tokio::test]
@@ -127,7 +137,14 @@ async fn one_malformed_tool_does_not_empty_the_list() {
         "neither the bad tool was skipped nor the failure reported: list={again:?} failures={failures:?}"
     );
     let notice = tokio::time::timeout(Duration::from_millis(400), bus.recv()).await;
-    assert!(notice.is_err(), "the malformed list was broadcast as a change: {notice:?}");
-    assert_eq!(std::fs::read_to_string(&saved).unwrap(), before, "the saved list was overwritten");
+    assert!(
+        notice.is_err(),
+        "the malformed list was broadcast as a change: {notice:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&saved).unwrap(),
+        before,
+        "the saved list was overwritten"
+    );
     pool.shutdown().await;
 }

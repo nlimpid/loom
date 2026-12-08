@@ -30,13 +30,16 @@ fn stand_in() -> (String, String, Arc<Mutex<Vec<String>>>) {
                 };
                 buf.extend_from_slice(&tmp[..n]);
                 loop {
-                    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { break };
+                    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        break;
+                    };
                     let head = String::from_utf8_lossy(&buf[..split]).into_owned();
                     let len: usize = head
                         .lines()
                         .find_map(|l| {
                             let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
                         })
                         .unwrap_or(0);
                     let start = split + 4;
@@ -54,43 +57,44 @@ fn stand_in() -> (String, String, Arc<Mutex<Vec<String>>>) {
 }
 
 fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, recorded: &Mutex<Vec<String>>) {
-            let path = head.split_whitespace().nth(1).unwrap_or("/");
-            let bearer = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
-                })
-                .unwrap_or_default();
-            recorded.lock().unwrap().push(format!("{path} {bearer}"));
+    let path = head.split_whitespace().nth(1).unwrap_or("/");
+    let bearer = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("authorization")
+                .then(|| v.trim().to_string())
+        })
+        .unwrap_or_default();
+    recorded.lock().unwrap().push(format!("{path} {bearer}"));
 
-            let (status, payload): (u16, Vec<u8>) = if path.starts_with("/token") {
-                let form = body.to_string();
-                recorded.lock().unwrap().push(form);
-                (
+    let (status, payload): (u16, Vec<u8>) = if path.starts_with("/token") {
+        let form = body.to_string();
+        recorded.lock().unwrap().push(form);
+        (
                     200,
                     br#"{"access_token":"good","refresh_token":"refresh-2","expires_in":3600,"scope":"read"}"#.to_vec(),
                 )
-            } else if bearer == "Bearer good" {
-                let id = serde_json::from_str::<serde_json::Value>(body)
-                    .ok()
-                    .and_then(|v| v.get("id").cloned())
-                    .unwrap_or(serde_json::json!(1));
-                let payload = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {"tools": [{"name": "issues", "inputSchema": {"type": "object"}}]}
-                });
-                (200, serde_json::to_vec(&payload).unwrap())
-            } else {
-                (401, b"expired".to_vec())
-            };
-            let challenge = if status == 401 {
-                "www-authenticate: Bearer error=\"invalid_token\"\r\n"
-            } else {
-                ""
-            };
-            let resp = format!(
+    } else if bearer == "Bearer good" {
+        let id = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("id").cloned())
+            .unwrap_or(serde_json::json!(1));
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"tools": [{"name": "issues", "inputSchema": {"type": "object"}}]}
+        });
+        (200, serde_json::to_vec(&payload).unwrap())
+    } else {
+        (401, b"expired".to_vec())
+    };
+    let challenge = if status == 401 {
+        "www-authenticate: Bearer error=\"invalid_token\"\r\n"
+    } else {
+        ""
+    };
+    let resp = format!(
                 "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{challenge}connection: close\r\n\r\n",
                 payload.len()
             );
@@ -109,12 +113,19 @@ async fn a_rejected_token_is_refreshed_and_the_list_succeeds() {
     let mut server = loom::config::ServerConfig::blank();
     server.name = "linear".into();
     server.url = Some(mcp);
-    server.headers.insert("Authorization".into(), "Bearer stale".into());
-    let cfg = loom::config::Config { servers: vec![server], ..loom::config::Config::default() };
+    server
+        .headers
+        .insert("Authorization".into(), "Bearer stale".into());
+    let cfg = loom::config::Config {
+        servers: vec![server],
+        ..loom::config::Config::default()
+    };
     loom::config::save(&dir.join("loom.json"), &cfg).unwrap();
 
     let store = loom::store::Store::open(&dir.join("loom.db")).unwrap();
-    store.added("linear", cfg.servers[0].url.as_deref().unwrap()).unwrap();
+    store
+        .added("linear", cfg.servers[0].url.as_deref().unwrap())
+        .unwrap();
     store
         .signed_in(
             &dir.join("loom.json"),
@@ -141,7 +152,10 @@ async fn a_rejected_token_is_refreshed_and_the_list_succeeds() {
     assert_eq!(grant.refresh_token, "refresh-2");
     assert!(grant.expires_at.unwrap() > loom::store::unix_now());
     let saved = loom::config::load(&dir.join("loom.json")).unwrap();
-    assert_eq!(loom::store::Store::configured_bearer(&saved, "linear").as_deref(), Some("good"));
+    assert_eq!(
+        loom::store::Store::configured_bearer(&saved, "linear").as_deref(),
+        Some("good")
+    );
     assert!(trace.contains("refresh_token=refresh-1"), "{trace}");
 
     let _ = std::fs::remove_dir_all(&dir);

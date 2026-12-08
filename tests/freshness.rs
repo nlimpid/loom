@@ -72,8 +72,10 @@ impl Fake {
     /// Make `required` the schema's required properties, without telling
     /// anyone.
     fn schema(&self, required: &[&str]) {
-        let properties: serde_json::Map<_, _> =
-            required.iter().map(|k| (k.to_string(), json!({"type": "string"}))).collect();
+        let properties: serde_json::Map<_, _> = required
+            .iter()
+            .map(|k| (k.to_string(), json!({"type": "string"})))
+            .collect();
         let schema = json!({"type": "object", "properties": properties, "required": required});
         std::fs::write(self.dir.join("schema.json"), schema.to_string()).unwrap();
     }
@@ -124,7 +126,9 @@ fn alive(pid: &str) -> bool {
     // only, so a test that read it failed on macOS every run. An exited
     // child stays visible until it is reaped, so reap first and ask again:
     // a zombie is not a running server.
-    let Ok(pid) = pid.parse::<i32>() else { return false };
+    let Ok(pid) = pid.parse::<i32>() else {
+        return false;
+    };
     #[cfg(unix)]
     {
         extern "C" {
@@ -152,11 +156,19 @@ async fn a_silent_schema_change_is_noticed_after_revalidate_secs() {
     assert_eq!(required_of(&pool.list_all().await), json!(["q"]));
 
     fake.schema(&["q", "limit"]);
-    pool.call("docs__search", json!({"q": "x", "limit": "1"})).await.unwrap();
-    assert_eq!(fake.count("tools/list"), 1, "a list younger than revalidateSecs is not asked again");
+    pool.call("docs__search", json!({"q": "x", "limit": "1"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.count("tools/list"),
+        1,
+        "a list younger than revalidateSecs is not asked again"
+    );
 
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    pool.call("docs__search", json!({"q": "x", "limit": "1"})).await.unwrap();
+    pool.call("docs__search", json!({"q": "x", "limit": "1"}))
+        .await
+        .unwrap();
     let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv())
         .await
         .expect("a notice after the background re-list")
@@ -178,7 +190,12 @@ async fn a_list_does_not_start_a_stopped_server() {
     until("the idle sweep to stop the backend", || !alive(&pid)).await;
     let listed = pool.list_all().await;
     assert_eq!(listed.len(), 1, "the cached list still answers");
-    assert_eq!(fake.count("start"), 1, "and the server was not started for it: {:?}", fake.log());
+    assert_eq!(
+        fake.count("start"),
+        1,
+        "and the server was not started for it: {:?}",
+        fake.log()
+    );
 
     pool.call("docs__search", json!({"q": "x"})).await.unwrap();
     assert_eq!(fake.count("start"), 2, "a call starts it");
@@ -194,7 +211,9 @@ async fn a_call_after_a_restart_is_checked_against_the_new_schema() {
 
     assert!(pool.call("docs__crash", json!({})).await.is_err());
     fake.schema(&["q", "limit"]);
-    pool.call("docs__search", json!({"q": "x", "limit": "1"})).await.unwrap();
+    pool.call("docs__search", json!({"q": "x", "limit": "1"}))
+        .await
+        .unwrap();
 
     let log = fake.log();
     let restart = log.iter().rposition(|l| l.starts_with("start")).unwrap();
@@ -203,7 +222,10 @@ async fn a_call_after_a_restart_is_checked_against_the_new_schema() {
         ["initialize", "tools/list", "tools/call search"],
         "the new process is listed before the call reaches it"
     );
-    let notice = tokio::time::timeout(Duration::from_secs(2), bus.recv()).await.unwrap().unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(2), bus.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(required_of(&notice.tools), json!(["q", "limit"]));
     pool.shutdown().await;
 }
@@ -216,9 +238,12 @@ async fn a_crashed_backend_is_started_again_on_the_next_call() {
     assert!(pool.call("docs__crash", json!({})).await.is_err());
 
     // Well inside callSecs: the dead connection is not waited on.
-    let again = tokio::time::timeout(Duration::from_secs(3), pool.call("docs__search", json!({"q": "x"})))
-        .await
-        .expect("the next call does not wait on the dead process");
+    let again = tokio::time::timeout(
+        Duration::from_secs(3),
+        pool.call("docs__search", json!({"q": "x"})),
+    )
+    .await
+    .expect("the next call does not wait on the dead process");
     assert_eq!(again.unwrap()["content"][0]["text"], "ok");
     assert_eq!(fake.count("start"), 2);
     pool.shutdown().await;
@@ -256,7 +281,12 @@ async fn two_calls_cause_one_re_list() {
     );
     a.unwrap();
     b.unwrap();
-    assert_eq!(fake.count("tools/list"), 2, "one list before the crash, one after: {:?}", fake.log());
+    assert_eq!(
+        fake.count("tools/list"),
+        2,
+        "one list before the crash, one after: {:?}",
+        fake.log()
+    );
     pool.shutdown().await;
 }
 
@@ -291,16 +321,25 @@ async fn an_announced_change_reaches_clients_once_whether_or_not_the_list_moved(
     // The server says its tools changed and they did not. The client still
     // hears it: the notification is the server's word, not loom's finding.
     pool.call("docs__announce", json!({})).await.unwrap();
-    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv()).await.unwrap().unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(required_of(&notice.tools), json!(["q"]));
 
     // They did change: one notice, not one from the re-list and another
     // from the announcement.
     fake.schema(&["q", "limit"]);
     pool.call("docs__announce", json!({})).await.unwrap();
-    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv()).await.unwrap().unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(required_of(&notice.tools), json!(["q", "limit"]));
     let extra = tokio::time::timeout(Duration::from_millis(500), bus.recv()).await;
-    assert!(extra.is_err(), "a second notice for the same change: {extra:?}");
+    assert!(
+        extra.is_err(),
+        "a second notice for the same change: {extra:?}"
+    );
     pool.shutdown().await;
 }

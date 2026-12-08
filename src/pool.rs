@@ -107,7 +107,9 @@ impl Slot {
     fn trusted(&self) -> bool {
         match (&self.conn, &self.listed) {
             (Some(conn), Some(listed)) => {
-                !conn.is_closed() && listed.generation == conn.generation() && listed.stale.is_none()
+                !conn.is_closed()
+                    && listed.generation == conn.generation()
+                    && listed.stale.is_none()
             }
             _ => false,
         }
@@ -225,7 +227,12 @@ impl Pool {
             // first call lists again through `store_listed`, which tells
             // the clients when the server changed while loom was down.
             if let Some(found) = saved::load(&self.schemas_dir, server) {
-                slot.listed = Some(Listed { tools: found.tools, at: Instant::now(), generation: 0, stale: None });
+                slot.listed = Some(Listed {
+                    tools: found.tools,
+                    at: Instant::now(),
+                    generation: 0,
+                    stale: None,
+                });
                 slot.previous = found.previous;
                 slot.changed_at = found.changed_at;
             }
@@ -273,7 +280,9 @@ impl Pool {
                 let now = Instant::now();
                 let before = {
                     let mut slots = self.slots.write().await;
-                    let Some(slot) = slots.get_mut(&server) else { return };
+                    let Some(slot) = slots.get_mut(&server) else {
+                        return;
+                    };
                     if slot.conn.as_ref().map(|c| c.generation()) != Some(generation) {
                         return;
                     }
@@ -286,7 +295,9 @@ impl Pool {
                 // Re-list so the notice carries the new schemas. A failure
                 // still notifies: clients list again, and a server that
                 // can't be reached is simply absent from that list.
-                let Some(pool) = self.me.upgrade() else { return };
+                let Some(pool) = self.me.upgrade() else {
+                    return;
+                };
                 tokio::spawn(async move {
                     match pool.relist_held(&server, Some(now)).await {
                         // The server said its tools changed, so clients hear
@@ -294,7 +305,10 @@ impl Pool {
                         // `store_listed` already told them when the
                         // fingerprint moved.
                         Ok(listed) => {
-                            if before.as_ref().map_or(true, |fp| *fp == listed.tools.fingerprint) {
+                            if before
+                                .as_ref()
+                                .is_none_or(|fp| *fp == listed.tools.fingerprint)
+                            {
                                 pool.broadcast_server(&server, &listed.tools);
                             }
                         }
@@ -368,7 +382,8 @@ impl Pool {
         // the connection is opened with a bearer the server will accept.
         // A server with no refresh token dials as it is.
         if let Some(bearer) = self.fresh_bearer(&cfg.name).await? {
-            cfg.headers.insert("Authorization".into(), format!("Bearer {bearer}"));
+            cfg.headers
+                .insert("Authorization".into(), format!("Bearer {bearer}"));
         }
         let generation = next_generation();
         let conn = Arc::new(Connection::dial(&cfg, self.events.clone(), generation).await?);
@@ -388,8 +403,10 @@ impl Pool {
                 // pasted bearer that the server rejected has to show.
                 Err(_) => return Err(e),
             };
-            cfg.headers.insert("Authorization".into(), format!("Bearer {bearer}"));
-            let conn = Arc::new(Connection::dial(&cfg, self.events.clone(), next_generation()).await?);
+            cfg.headers
+                .insert("Authorization".into(), format!("Bearer {bearer}"));
+            let conn =
+                Arc::new(Connection::dial(&cfg, self.events.clone(), next_generation()).await?);
             conn.initialize(timeout).await?;
             return self.store_conn(name, conn).await;
         }
@@ -433,7 +450,9 @@ impl Pool {
     /// the token is not due, or this server has nothing to refresh with.
     async fn fresh_bearer(&self, name: &str) -> Result<Option<String>> {
         let grant = match Store::open(&self.store_path).and_then(|s| s.refresh_grant(name)) {
-            Ok(Some(grant)) if crate::auth::due(grant.expires_at, crate::store::unix_now()) => grant,
+            Ok(Some(grant)) if crate::auth::due(grant.expires_at, crate::store::unix_now()) => {
+                grant
+            }
             _ => return Ok(None),
         };
         self.refresh_grant(name, &grant).await.map(Some)
@@ -445,16 +464,25 @@ impl Pool {
     async fn refresh_after_rejection(&self, name: &str) -> Result<String> {
         let grant = Store::open(&self.store_path)
             .and_then(|s| s.refresh_grant(name))?
-            .ok_or_else(|| anyhow!("{name}: the token was rejected and there is no refresh token"))?;
+            .ok_or_else(|| {
+                anyhow!("{name}: the token was rejected and there is no refresh token")
+            })?;
         let bearer = self.refresh_grant(name, &grant).await?;
         self.drop_conn(name).await;
         Ok(bearer)
     }
 
-    async fn refresh_grant(&self, name: &str, grant: &crate::store::RefreshGrant) -> Result<String> {
+    async fn refresh_grant(
+        &self,
+        name: &str,
+        grant: &crate::store::RefreshGrant,
+    ) -> Result<String> {
         let lock = {
             let mut locks = self.refresh_locks.lock().await;
-            locks.entry(name.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+            locks
+                .entry(name.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
         };
         let _held = lock.lock().await;
         // The wait may have been for a refresh that already finished.
@@ -483,7 +511,10 @@ impl Pool {
                     name,
                     &fresh.access_token,
                     Some(&fresh.refresh_token),
-                    fresh.scope.as_deref().or(store.status(name)?.and_then(|s| s.scope).as_deref()),
+                    fresh
+                        .scope
+                        .as_deref()
+                        .or(store.status(name)?.and_then(|s| s.scope).as_deref()),
                     tools,
                     fresh.expires_at,
                     &current.token_endpoint,
@@ -574,7 +605,8 @@ impl Pool {
     /// [`Self::relist`] counted as work in flight, so the idle sweep does
     /// not stop the connection mid-list.
     async fn relist_held(&self, name: &str, after: Option<Instant>) -> Result<Listed> {
-        self.with_server(name, |_, _| async move { self.relist(name, after).await }).await
+        self.with_server(name, |_, _| async move { self.relist(name, after).await })
+            .await
     }
 
     /// Ask the backend for its tools, one re-list at a time per server. A
@@ -583,14 +615,18 @@ impl Pool {
     async fn relist(&self, name: &str, after: Option<Instant>) -> Result<Listed> {
         let lock = {
             let slots = self.slots.read().await;
-            slots.get(name).ok_or_else(|| anyhow!("no server {name}"))?.relist.clone()
+            slots
+                .get(name)
+                .ok_or_else(|| anyhow!("no server {name}"))?
+                .relist
+                .clone()
         };
         let _held = lock.lock().await;
         {
             let slots = self.slots.read().await;
             let slot = slots.get(name).ok_or_else(|| anyhow!("no server {name}"))?;
             if let Some(listed) = slot.listed.as_ref().filter(|_| slot.trusted()) {
-                if after.map_or(true, |after| listed.at > after) {
+                if after.is_none_or(|after| listed.at > after) {
                     return Ok(listed.clone());
                 }
             }
@@ -617,7 +653,10 @@ impl Pool {
             Err(e) => {
                 let mut slots = self.slots.write().await;
                 if let Some(slot) = slots.get_mut(name) {
-                    slot.failed = Some(Failure { at: Instant::now(), reason: e.to_string() });
+                    slot.failed = Some(Failure {
+                        at: Instant::now(),
+                        reason: e.to_string(),
+                    });
                 }
                 Err(e)
             }
@@ -627,11 +666,24 @@ impl Pool {
     /// The one place a list is stored. A fingerprint that moved keeps the
     /// old list as `previous` and tells every client; the same fingerprint
     /// only marks the cache fresh.
-    async fn store_listed(&self, name: &str, new: ListedTools, generation: u64, asked: Instant) -> Listed {
-        let mut listed = Listed { tools: new, at: asked, generation, stale: None };
+    async fn store_listed(
+        &self,
+        name: &str,
+        new: ListedTools,
+        generation: u64,
+        asked: Instant,
+    ) -> Listed {
+        let mut listed = Listed {
+            tools: new,
+            at: asked,
+            generation,
+            stale: None,
+        };
         let changed = {
             let mut slots = self.slots.write().await;
-            let Some(slot) = slots.get_mut(name) else { return listed };
+            let Some(slot) = slots.get_mut(name) else {
+                return listed;
+            };
             let old = slot.listed.take();
             let first = old.is_none();
             // A list_changed that arrived after this list was asked for
@@ -735,9 +787,10 @@ impl Pool {
     }
 
     pub async fn call(&self, router_name: &str, arguments: Value) -> Result<Value> {
-        let (server, tool) = self.resolve(router_name).await.ok_or_else(|| {
-            anyhow!("unknown tool {router_name}: no enabled server lists it")
-        })?;
+        let (server, tool) = self
+            .resolve(router_name)
+            .await
+            .ok_or_else(|| anyhow!("unknown tool {router_name}: no enabled server lists it"))?;
         self.with_server(&server, |_, timeout| {
             let (server, tool, arguments) = (server.clone(), tool.clone(), arguments.clone());
             async move { self.call_checked(&server, &tool, arguments, timeout).await }
@@ -750,7 +803,13 @@ impl Pool {
     /// was made against was not re-listed for it, re-list once; if the
     /// tool's key moved, the change rides along in `_meta["loom/schema"]`.
     /// The call is never sent again.
-    async fn call_checked(&self, server: &str, tool: &str, arguments: Value, timeout: Duration) -> Result<Value> {
+    async fn call_checked(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let started = Instant::now();
         // A list that fails does not stop the call: the backend is the
         // judge of its own arguments, and the call may still go through.
@@ -767,7 +826,9 @@ impl Pool {
         if !rejected(&outcome) || used.at >= started || used.at.elapsed() < EXPLAIN_MIN_AGE {
             return outcome;
         }
-        let Ok(fresh) = self.relist(server, Some(used.at)).await else { return outcome };
+        let Ok(fresh) = self.relist(server, Some(used.at)).await else {
+            return outcome;
+        };
         let before = used.tools.tools.iter().find(|t| t.name == tool);
         let after = fresh.tools.tools.iter().find(|t| t.name == tool);
         if before.map(Tool::key) == after.map(Tool::key) {
@@ -788,7 +849,10 @@ impl Pool {
             annotations: None,
             meta: None,
         };
-        let mut note = json!(crate::schema_diff::diff(before.unwrap_or(&none), after.unwrap_or(&none)));
+        let mut note = json!(crate::schema_diff::diff(
+            before.unwrap_or(&none),
+            after.unwrap_or(&none)
+        ));
         note["server"] = json!(server);
         note["tool"] = json!(tool);
         note["listed"] = json!(after.is_some());
@@ -869,7 +933,9 @@ impl Pool {
             let mut exposed = Vec::new();
             let mut uncached = false;
             for name in &names {
-                let Some(slot) = slots.get(name) else { continue };
+                let Some(slot) = slots.get(name) else {
+                    continue;
+                };
                 let Some(listed) = &slot.listed else {
                     uncached = true;
                     continue;
@@ -1014,7 +1080,10 @@ fn expose(server: &str, listed: &ListedTools) -> Vec<ExposedTool> {
 fn tool_named(tools: &[ExposedTool], router_name: &str) -> Option<(String, String)> {
     let mut tools = tools.to_vec();
     disambiguate(&mut tools);
-    tools.into_iter().find(|t| t.router_name == router_name).map(|t| (t.server, t.tool))
+    tools
+        .into_iter()
+        .find(|t| t.router_name == router_name)
+        .map(|t| (t.server, t.tool))
 }
 
 fn disambiguate(tools: &mut [ExposedTool]) {
@@ -1051,7 +1120,8 @@ pub fn tool_to_json(tool: &ExposedTool) -> Value {
     let mut spec = serde_json::to_value(&tool.spec).unwrap_or_else(|_| json!({}));
     if let Some(obj) = spec.as_object_mut() {
         obj.insert("name".into(), Value::String(tool.router_name.clone()));
-        obj.entry("inputSchema").or_insert_with(|| json!({"type": "object", "properties": {}}));
+        obj.entry("inputSchema")
+            .or_insert_with(|| json!({"type": "object", "properties": {}}));
     }
     spec
 }
@@ -1069,5 +1139,8 @@ pub fn test_config(program: &std::path::Path) -> crate::config::Config {
     server.command = Some("python3".into());
     server.args = vec![program.display().to_string()];
     server.about = Some("a fake that grows its schema".into());
-    Config { servers: vec![server], ..Config::default() }
+    Config {
+        servers: vec![server],
+        ..Config::default()
+    }
 }

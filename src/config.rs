@@ -162,8 +162,15 @@ impl ServerConfig {
         if self.name.is_empty() || self.name.len() > 48 {
             anyhow::bail!("server name must be 1 to 48 characters");
         }
-        if !self.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            anyhow::bail!("server name {:?} may only use letters, digits, '-' and '_'", self.name);
+        if !self
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            anyhow::bail!(
+                "server name {:?} may only use letters, digits, '-' and '_'",
+                self.name
+            );
         }
         match self.resolved_transport() {
             Transport::Stdio if self.command.as_deref().unwrap_or("").is_empty() => {
@@ -208,14 +215,18 @@ pub fn load_or_create_token() -> Result<String> {
         }
     }
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for the token: {e}"))?;
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("no randomness for the token: {e}"))?;
     let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::create_dir_all(state_dir()).with_context(|| format!("creating {}", state_dir().display()))?;
+    std::fs::create_dir_all(state_dir())
+        .with_context(|| format!("creating {}", state_dir().display()))?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path).with_context(|| format!("writing {}", path.display()))?;
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("writing {}", path.display()))?;
     std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes())?;
     Ok(token)
 }
@@ -224,10 +235,10 @@ pub fn load(path: &Path) -> Result<Config> {
     if !path.exists() {
         return Ok(Config::default());
     }
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let cfg: Config = serde_json::from_str(&text)
-        .with_context(|| format!("parsing {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let cfg: Config =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     for s in &cfg.servers {
         s.validate()?;
     }

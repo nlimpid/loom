@@ -43,13 +43,16 @@ fn stand_in() -> (String, Arc<Mutex<Vec<Hit>>>) {
                     };
                     buf.extend_from_slice(&tmp[..n]);
                     loop {
-                        let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { break };
+                        let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            break;
+                        };
                         let head = String::from_utf8_lossy(&buf[..split]).into_owned();
                         let len: usize = head
                             .lines()
                             .find_map(|l| {
                                 let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())?
                             })
                             .unwrap_or(0);
                         let start = split + 4;
@@ -67,15 +70,35 @@ fn stand_in() -> (String, Arc<Mutex<Vec<Hit>>>) {
     (format!("http://{addr}/mcp"), hits)
 }
 
-fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, hits: &Mutex<Vec<Hit>>, opened: Instant) {
+fn answer(
+    stream: &mut std::net::TcpStream,
+    head: &str,
+    body: &str,
+    hits: &Mutex<Vec<Hit>>,
+    opened: Instant,
+) {
     if head.starts_with("GET") {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
         return;
     }
     let msg: Value = serde_json::from_str(body).unwrap_or(json!({}));
-    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
-    let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-    hits.lock().unwrap().push(Hit { at: opened.elapsed(), method: method.clone(), name: name.clone() });
+    let method = msg
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
+    let name = msg
+        .pointer("/params/name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .to_string();
+    hits.lock().unwrap().push(Hit {
+        at: opened.elapsed(),
+        method: method.clone(),
+        name: name.clone(),
+    });
     if name == "slow" {
         std::thread::sleep(Duration::from_secs(3));
     }
@@ -99,7 +122,8 @@ fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, hits: &Mutex
         _ => json!({}),
     };
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let payload = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
+    let payload =
+        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
         payload.len()
@@ -113,7 +137,11 @@ fn config(url: &str, call_secs: u64) -> loom::config::Config {
     server.name = "docs".into();
     server.transport = loom::config::Transport::Http;
     server.url = Some(url.into());
-    loom::config::Config { servers: vec![server], call_secs, ..loom::config::Config::default() }
+    loom::config::Config {
+        servers: vec![server],
+        call_secs,
+        ..loom::config::Config::default()
+    }
 }
 
 fn calls(hits: &Mutex<Vec<Hit>>) -> Vec<(Duration, String)> {
@@ -154,16 +182,29 @@ async fn calls_to_one_http_server_run_together_and_a_timed_out_call_is_not_deliv
     let tight = loom::Pool::start(&config(&url, 1), &dir).await;
     let before = calls(&hits).len();
     let given_up = Instant::now();
-    let err = tight.call("docs__slow", json!({})).await.expect_err("slow outruns callSecs");
+    let err = tight
+        .call("docs__slow", json!({}))
+        .await
+        .expect_err("slow outruns callSecs");
     assert!(err.to_string().contains("did not answer in 1s"), "{err}");
     let late = calls(&hits).into_iter().skip(before).filter(|(at, name)| {
         name == "slow" && at.saturating_sub(Duration::from_millis(100)) > given_up.elapsed()
     });
-    assert_eq!(late.count(), 0, "the timed-out call was delivered: {:?}", calls(&hits));
+    assert_eq!(
+        late.count(),
+        0,
+        "the timed-out call was delivered: {:?}",
+        calls(&hits)
+    );
 
     let started = Instant::now();
-    let fast = tokio::time::timeout(Duration::from_secs(2), tight.call("docs__fast", json!({}))).await;
-    assert!(fast.is_ok(), "a POST that never answers blocked the next call for {:?}", started.elapsed());
+    let fast =
+        tokio::time::timeout(Duration::from_secs(2), tight.call("docs__fast", json!({}))).await;
+    assert!(
+        fast.is_ok(),
+        "a POST that never answers blocked the next call for {:?}",
+        started.elapsed()
+    );
     assert_eq!(fast.unwrap().unwrap()["content"][0]["text"], "fast");
     pool.shutdown().await;
     tight.shutdown().await;

@@ -64,7 +64,12 @@ impl Fixture {
             let mut server = loom::config::ServerConfig::blank();
             server.name = name.to_string();
             server.command = Some("python3".into());
-            server.args = vec![fake.display().to_string(), name.to_string(), dir.display().to_string(), mode.to_string()];
+            server.args = vec![
+                fake.display().to_string(),
+                name.to_string(),
+                dir.display().to_string(),
+                mode.to_string(),
+            ];
             server.validate().unwrap();
             cfg.servers.push(server);
         }
@@ -83,7 +88,11 @@ impl Fixture {
     }
 
     fn count(&self, server: &str, method: &str) -> usize {
-        self.log(server).unwrap_or_default().iter().filter(|m| *m == method).count()
+        self.log(server)
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| *m == method)
+            .count()
     }
 }
 
@@ -114,7 +123,10 @@ async fn a_refusal_re_lists_first() {
     // so; the re-list finds it and the call goes through.
     let (status, body) = f.call("docs", "x", &["--q", "a", "--limit", "3"]).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["result"]["content"][0]["text"], r#"docs:{"limit": 3, "q": "a"}"#);
+    assert_eq!(
+        body["result"]["content"][0]["text"],
+        r#"docs:{"limit": 3, "q": "a"}"#
+    );
     assert_eq!(f.count("docs", "tools/list"), 2);
     // A flag no list has is refused, and only after a list made for it.
     let (status, body) = f.call("docs", "x", &["--limt", "3"]).await;
@@ -123,7 +135,11 @@ async fn a_refusal_re_lists_first() {
     assert_eq!(body["flag"], "limt");
     assert_eq!(body["suggest"], "limit");
     assert_eq!(f.count("docs", "tools/list"), 3);
-    assert_eq!(f.count("docs", "tools/call"), 1, "a refused call never reaches the backend");
+    assert_eq!(
+        f.count("docs", "tools/call"),
+        1,
+        "a refused call never reaches the backend"
+    );
 }
 
 #[tokio::test]
@@ -133,7 +149,13 @@ async fn a_removed_flag_says_removed_and_help_marks_the_new_one() {
     let (status, body) = f.call("docs", "x", &["--bogus"]).await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["removed"], false);
-    assert!(body["error"].as_str().unwrap().contains("the flags are --cursor, --q"), "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("the flags are --cursor, --q"),
+        "{body}"
+    );
 
     let (status, body) = f.call("docs", "x", &["--limit", "3"]).await;
     assert_eq!(status, 422, "{body}");
@@ -142,14 +164,24 @@ async fn a_removed_flag_says_removed_and_help_marks_the_new_one() {
     assert_eq!(body["removed"], true);
     assert_eq!(body["suggest"], Value::Null);
     let error = body["error"].as_str().unwrap();
-    assert!(error.contains("--limit was removed from the schema at "), "{body}");
+    assert!(
+        error.contains("--limit was removed from the schema at "),
+        "{body}"
+    );
 
     let (status, body) = f.call("docs", "x", &["--help"]).await;
     assert_eq!(status, 200, "{body}");
     let help = body["help"].as_str().unwrap();
     let cursor = help.lines().find(|l| l.contains("--cursor")).unwrap();
     assert!(cursor.contains("new since"), "{help}");
-    assert!(!help.lines().find(|l| l.contains("--q ")).unwrap().contains("new since"), "{help}");
+    assert!(
+        !help
+            .lines()
+            .find(|l| l.contains("--q "))
+            .unwrap()
+            .contains("new since"),
+        "{help}"
+    );
     assert_eq!(f.count("docs", "tools/call"), 0);
 }
 

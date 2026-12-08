@@ -15,7 +15,9 @@ fn get(addr: &str, target: &str, headers: &[(&str, &str)]) -> (u16, String) {
     }
     req.push_str("Connection: close\r\n\r\n");
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     stream.write_all(req.as_bytes()).unwrap();
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -26,8 +28,17 @@ fn get(addr: &str, target: &str, headers: &[(&str, &str)]) -> (u16, String) {
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    let head = String::from_utf8_lossy(&buf).split("\r\n\r\n").next().unwrap_or("").to_string();
-    let status = head.split_whitespace().nth(1).unwrap_or("0").parse().unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf)
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
     (status, head)
 }
 
@@ -45,11 +56,18 @@ async fn the_sign_in_pages_need_the_token_behind_a_public_url() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         for _ in 0..16 {
-            let Ok((socket, _)) = listener.accept() else { break };
+            let Ok((socket, _)) = listener.accept() else {
+                break;
+            };
             socket.set_nonblocking(true).ok();
-            let socket = rt.block_on(async { tokio::net::TcpStream::from_std(socket) }).expect("from_std");
+            let socket = rt
+                .block_on(async { tokio::net::TcpStream::from_std(socket) })
+                .expect("from_std");
             rt.block_on(front.handle_conn_pub(socket)).ok();
         }
     });
@@ -72,8 +90,14 @@ async fn the_sign_in_pages_need_the_token_behind_a_public_url() {
     assert_eq!(status, 303, "{head}");
     let head = head.to_ascii_lowercase();
     assert!(head.contains("\r\nlocation: /login/linear\r\n"), "{head}");
-    assert!(head.contains(&format!("set-cookie: loom_token={token};")), "{head}");
-    assert!(head.contains("httponly") && head.contains("secure"), "{head}");
+    assert!(
+        head.contains(&format!("set-cookie: loom_token={token};")),
+        "{head}"
+    );
+    assert!(
+        head.contains("httponly") && head.contains("secure"),
+        "{head}"
+    );
 
     let cookie = format!("theme=dark; loom_token={token}");
     assert_eq!(get(&addr, "/", &[("Cookie", cookie.as_str())]).0, 200);

@@ -22,7 +22,10 @@ pub enum Bound {
     Help(String),
     /// The `arguments` of `tools/call`, and `--output` when it was given
     /// after the tool name and the schema has no `output` property.
-    Call { arguments: Value, output: Option<String> },
+    Call {
+        arguments: Value,
+        output: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +152,12 @@ pub type Previous<'a> = Option<(&'a Tool, SystemTime)>;
 
 /// Bind the words after the tool name to `tool`'s input schema. `base`
 /// is `--json`, the arguments the flags are laid over.
-pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>, previous: Previous) -> Result<Bound, FlagError> {
+pub fn bind(
+    tool: &ExposedTool,
+    argv: &[String],
+    base: Option<&Value>,
+    previous: Previous,
+) -> Result<Bound, FlagError> {
     let schema = input_schema(tool);
     let props = properties(&schema);
     let names: Vec<&str> = props.keys().map(|k| k.as_str()).collect();
@@ -192,12 +200,13 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>, previous:
             }
             Match::None => {
                 // `--no-x` is `x = false` when `x` is a boolean.
-                let negated = name.strip_prefix("no-").filter(|_| inline.is_none()).and_then(|rest| {
-                    match match_name(rest, names.iter().copied()) {
+                let negated = name
+                    .strip_prefix("no-")
+                    .filter(|_| inline.is_none())
+                    .and_then(|rest| match match_name(rest, names.iter().copied()) {
                         Match::Found(p) if type_of(&props[p]) == Some("boolean") => Some(p),
                         _ => None,
-                    }
-                });
+                    });
                 if let Some(p) = negated {
                     args.insert(p.to_string(), Value::Bool(false));
                     continue;
@@ -208,7 +217,10 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>, previous:
                     "output" => {
                         let value = take(name, inline, argv, &mut i)?;
                         if value != "text" && value != "json" {
-                            return Err(bad_value(name, format!("--output is text or json, not {value}")));
+                            return Err(bad_value(
+                                name,
+                                format!("--output is text or json, not {value}"),
+                            ));
                         }
                         output = Some(value);
                         continue;
@@ -256,7 +268,12 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>, previous:
             Some("boolean") => match inline.as_deref() {
                 None | Some("true") => Value::Bool(true),
                 Some("false") => Value::Bool(false),
-                Some(other) => return Err(bad_value(name, format!("--{name} is true or false, not {other}"))),
+                Some(other) => {
+                    return Err(bad_value(
+                        name,
+                        format!("--{name} is true or false, not {other}"),
+                    ))
+                }
             },
             Some("array") => {
                 let raw = take(name, inline, argv, &mut i)?;
@@ -265,7 +282,9 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>, previous:
                     Some(kind @ ("string" | "integer" | "number" | "boolean")) => {
                         let item = coerce(name, kind, &raw)?;
                         check_enum(name, &items, &item)?;
-                        let slot = args.entry(prop.to_string()).or_insert_with(|| Value::Array(Vec::new()));
+                        let slot = args
+                            .entry(prop.to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
                         if !slot.is_array() {
                             *slot = Value::Array(Vec::new());
                         }
@@ -275,7 +294,9 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>, previous:
                     _ => json_or_string(&raw),
                 }
             }
-            Some(kind @ ("string" | "integer" | "number")) => coerce(name, kind, &take(name, inline, argv, &mut i)?)?,
+            Some(kind @ ("string" | "integer" | "number")) => {
+                coerce(name, kind, &take(name, inline, argv, &mut i)?)?
+            }
             _ => json_or_string(&take(name, inline, argv, &mut i)?),
         };
         check_enum(name, spec, &value)?;
@@ -297,7 +318,10 @@ pub fn bind(tool: &ExposedTool, argv: &[String], base: Option<&Value>, previous:
             removed: false,
         });
     }
-    Ok(Bound::Call { arguments: Value::Object(args), output })
+    Ok(Bound::Call {
+        arguments: Value::Object(args),
+        output,
+    })
 }
 
 fn unknown_flag(tool: &ExposedTool, flag: &str, previous: Previous) -> FlagError {
@@ -312,12 +336,23 @@ fn unknown_flag(tool: &ExposedTool, flag: &str, previous: Previous) -> FlagError
 }
 
 fn bad_value(flag: &str, message: String) -> FlagError {
-    FlagError { kind: FlagErrorKind::BadValue, message, flag: Some(flag.to_string()), suggest: None, removed: false }
+    FlagError {
+        kind: FlagErrorKind::BadValue,
+        message,
+        flag: Some(flag.to_string()),
+        suggest: None,
+        removed: false,
+    }
 }
 
 /// The value after `--name`: `--name=v`, or the next word verbatim, even
 /// one that starts with `-` or looks like a number.
-fn take(name: &str, inline: Option<String>, argv: &[String], i: &mut usize) -> Result<String, FlagError> {
+fn take(
+    name: &str,
+    inline: Option<String>,
+    argv: &[String],
+    i: &mut usize,
+) -> Result<String, FlagError> {
     if let Some(v) = inline {
         return Ok(v);
     }
@@ -345,7 +380,10 @@ fn coerce(name: &str, kind: &str, raw: &str) -> Result<Value, FlagError> {
         "boolean" => match raw {
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
-            _ => Err(bad_value(name, format!("--{name} takes true or false, not {raw}"))),
+            _ => Err(bad_value(
+                name,
+                format!("--{name} takes true or false, not {raw}"),
+            )),
         },
         _ => Ok(json_or_string(raw)),
     }
@@ -363,7 +401,14 @@ fn check_enum(name: &str, spec: &Value, value: &Value) -> Result<(), FlagError> 
         return Ok(());
     }
     let listed: Vec<String> = choices.iter().map(choice_text).collect();
-    Err(bad_value(name, format!("--{name} is one of {}, not {}", listed.join(", "), choice_text(value))))
+    Err(bad_value(
+        name,
+        format!(
+            "--{name} is one of {}, not {}",
+            listed.join(", "),
+            choice_text(value)
+        ),
+    ))
 }
 
 fn choice_text(v: &Value) -> String {
@@ -380,11 +425,16 @@ fn choice_text(v: &Value) -> String {
 fn refuses_unknown(schema: &Value, props: &BTreeMap<String, Value>) -> bool {
     !props.is_empty()
         && schema.get("additionalProperties") != Some(&Value::Bool(true))
-        && ["anyOf", "oneOf", "allOf", "$ref"].iter().all(|k| schema.get(*k).is_none())
+        && ["anyOf", "oneOf", "allOf", "$ref"]
+            .iter()
+            .all(|k| schema.get(*k).is_none())
 }
 
 fn input_schema(tool: &ExposedTool) -> Value {
-    tool.spec.input_schema.clone().unwrap_or_else(|| serde_json::json!({"type": "object"}))
+    tool.spec
+        .input_schema
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({"type": "object"}))
 }
 
 fn properties(schema: &Value) -> BTreeMap<String, Value> {
@@ -399,7 +449,11 @@ fn required(schema: &Value) -> Vec<String> {
     schema
         .get("required")
         .and_then(|r| r.as_array())
-        .map(|r| r.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .map(|r| {
+            r.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -413,7 +467,10 @@ fn scalar_type(spec: &Value) -> Option<&str> {
     match spec.get("type")? {
         Value::String(s) => Some(s),
         Value::Array(kinds) => {
-            let mut named = kinds.iter().filter_map(|k| k.as_str()).filter(|k| *k != "null");
+            let mut named = kinds
+                .iter()
+                .filter_map(|k| k.as_str())
+                .filter(|k| *k != "null");
             let one = named.next()?;
             named.next().is_none().then_some(one)
         }
@@ -446,14 +503,26 @@ pub fn help_text(tool: &ExposedTool, previous: Previous) -> String {
         return lines.join("\n");
     }
     let required = required(&schema);
-    let added = previous.map(|(old, at)| (schema_diff::diff(old, &tool.spec).added, schema_diff::clock(at)));
+    let added = previous.map(|(old, at)| {
+        (
+            schema_diff::diff(old, &tool.spec).added,
+            schema_diff::clock(at),
+        )
+    });
     for (name, spec) in &props {
         let kind = match scalar_type(spec) {
-            Some("array") => format!("{}, repeatable", scalar_type(spec.get("items").unwrap_or(&Value::Null)).unwrap_or("value")),
+            Some("array") => format!(
+                "{}, repeatable",
+                scalar_type(spec.get("items").unwrap_or(&Value::Null)).unwrap_or("value")
+            ),
             Some(kind) => kind.to_string(),
             None => "json".to_string(),
         };
-        let need = if required.contains(name) { "required" } else { "optional" };
+        let need = if required.contains(name) {
+            "required"
+        } else {
+            "optional"
+        };
         let mut tail = format!("{kind}, {need}");
         if let Some((added, at)) = &added {
             if added.contains(name) {
@@ -464,7 +533,11 @@ pub fn help_text(tool: &ExposedTool, previous: Previous) -> String {
             let listed: Vec<String> = choices.iter().map(choice_text).collect();
             tail.push_str(&format!(", one of {}", listed.join("|")));
         }
-        if let Some(about) = spec.get("description").and_then(|d| d.as_str()).filter(|d| !d.is_empty()) {
+        if let Some(about) = spec
+            .get("description")
+            .and_then(|d| d.as_str())
+            .filter(|d| !d.is_empty())
+        {
             tail.push_str(&format!(". {about}"));
         }
         lines.push(format!("  --{name:<18} {tail}"));
@@ -535,26 +608,54 @@ mod tests {
     #[test]
     fn a_hyphenated_tool_name_resolves() {
         let listed = ["create-issue", "list_issues", "getUser"];
-        assert_eq!(match_name("create-issue", listed), Match::Found("create-issue"));
-        assert_eq!(match_name("create_issue", listed), Match::Found("create-issue"));
-        assert_eq!(match_name("list-issues", listed), Match::Found("list_issues"));
+        assert_eq!(
+            match_name("create-issue", listed),
+            Match::Found("create-issue")
+        );
+        assert_eq!(
+            match_name("create_issue", listed),
+            Match::Found("create-issue")
+        );
+        assert_eq!(
+            match_name("list-issues", listed),
+            Match::Found("list_issues")
+        );
         assert_eq!(match_name("get-user", listed), Match::Found("getUser"));
         // Two listed names that fold together: the exact one wins, and a
         // third spelling is ambiguous and names both.
         let both = ["a_b", "a-b"];
         assert_eq!(match_name("a_b", both), Match::Found("a_b"));
-        assert_eq!(match_name("A-B", both), Match::Ambiguous(vec!["a_b", "a-b"]));
+        assert_eq!(
+            match_name("A-B", both),
+            Match::Ambiguous(vec!["a_b", "a-b"])
+        );
     }
 
     #[test]
     fn a_repeated_flag_becomes_an_array() {
-        let args = call(bind(&issue(), &words(&["--title", "t", "--labels", "bug", "--labels", "p1"]), None, None).unwrap());
+        let args = call(
+            bind(
+                &issue(),
+                &words(&["--title", "t", "--labels", "bug", "--labels", "p1"]),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
         assert_eq!(args["labels"], json!(["bug", "p1"]));
     }
 
     #[test]
     fn a_large_integer_keeps_its_digits() {
-        let args = call(bind(&issue(), &words(&["--title", "t", "--limit", "9007199254740993"]), None, None).unwrap());
+        let args = call(
+            bind(
+                &issue(),
+                &words(&["--title", "t", "--limit", "9007199254740993"]),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
         assert_eq!(args["limit"].to_string(), "9007199254740993");
     }
 
@@ -564,17 +665,33 @@ mod tests {
             "search",
             json!({"type": "object", "properties": {"q": {"type": "string"}}, "additionalProperties": true}),
         );
-        let args = call(bind(&open, &words(&["--q", "x", "--page-size", "5"]), None, None).unwrap());
+        let args =
+            call(bind(&open, &words(&["--q", "x", "--page-size", "5"]), None, None).unwrap());
         assert_eq!(args["page-size"], json!(5));
         // The same flag against a closed schema is refused.
-        let closed = tool("search", json!({"type": "object", "properties": {"q": {"type": "string"}}}));
-        let err = bind(&closed, &words(&["--q", "x", "--page-size", "5"]), None, None).unwrap_err();
+        let closed = tool(
+            "search",
+            json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        );
+        let err = bind(
+            &closed,
+            &words(&["--q", "x", "--page-size", "5"]),
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.kind, FlagErrorKind::UnknownFlag);
     }
 
     #[test]
     fn a_typo_gets_a_suggestion() {
-        let err = bind(&issue(), &words(&["--title", "t", "--limt", "3"]), None, None).unwrap_err();
+        let err = bind(
+            &issue(),
+            &words(&["--title", "t", "--limt", "3"]),
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.kind, FlagErrorKind::UnknownFlag);
         assert_eq!(err.flag.as_deref(), Some("limt"));
         assert_eq!(err.suggest.as_deref(), Some("limit"));
@@ -585,18 +702,39 @@ mod tests {
     #[test]
     fn a_removed_flag_says_when_and_help_marks_the_new_one() {
         // Before the change the tool took --draft and no --labels.
-        let old = tool("create_issue", json!({"type": "object", "properties": {"title": {}, "draft": {}}})).spec;
+        let old = tool(
+            "create_issue",
+            json!({"type": "object", "properties": {"title": {}, "draft": {}}}),
+        )
+        .spec;
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(14 * 3600 + 2 * 60);
         let mut now = issue();
-        now.spec.input_schema.as_mut().unwrap()["properties"].as_object_mut().unwrap().remove("draft");
-        let err = bind(&now, &words(&["--title", "t", "--draft"]), None, Some((&old, at))).unwrap_err();
+        now.spec.input_schema.as_mut().unwrap()["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("draft");
+        let err = bind(
+            &now,
+            &words(&["--title", "t", "--draft"]),
+            None,
+            Some((&old, at)),
+        )
+        .unwrap_err();
         assert_eq!(err.kind, FlagErrorKind::UnknownFlag);
         assert!(err.removed);
         assert_eq!(err.suggest, None);
-        assert_eq!(err.message, "github create_issue: --draft was removed from the schema at 14:02 UTC");
+        assert_eq!(
+            err.message,
+            "github create_issue: --draft was removed from the schema at 14:02 UTC"
+        );
 
         let help = help_text(&now, Some((&old, at)));
-        let line = |flag: &str| help.lines().find(|l| l.trim_start().starts_with(&format!("--{flag} "))).unwrap().to_string();
+        let line = |flag: &str| {
+            help.lines()
+                .find(|l| l.trim_start().starts_with(&format!("--{flag} ")))
+                .unwrap()
+                .to_string()
+        };
         assert!(line("labels").contains("new since 14:02 UTC"), "{help}");
         assert!(line("limit").contains("new since"), "{help}");
         assert!(!line("title").contains("new since"), "{help}");
@@ -605,15 +743,32 @@ mod tests {
 
     #[test]
     fn a_boolean_never_takes_the_next_word() {
-        let err = bind(&issue(), &words(&["--draft", "--title", "t", "yes"]), None, None).unwrap_err();
+        let err = bind(
+            &issue(),
+            &words(&["--draft", "--title", "t", "yes"]),
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(err.message.contains("takes flags, not yes"), "{err}");
-        let args = call(bind(&issue(), &words(&["--title", "t", "--no-draft"]), None, None).unwrap());
+        let args = call(
+            bind(
+                &issue(),
+                &words(&["--title", "t", "--no-draft"]),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
         assert_eq!(args["draft"], json!(false));
     }
 
     #[test]
     fn a_value_outside_the_enum_lists_the_choices() {
-        let t = tool("set", json!({"type": "object", "properties": {"state": {"type": "string", "enum": ["open", "closed"]}}}));
+        let t = tool(
+            "set",
+            json!({"type": "object", "properties": {"state": {"type": "string", "enum": ["open", "closed"]}}}),
+        );
         let err = bind(&t, &words(&["--state", "shut"]), None, None).unwrap_err();
         assert_eq!(err.kind, FlagErrorKind::BadValue);
         assert!(err.message.contains("open, closed"), "{err}");
@@ -621,8 +776,14 @@ mod tests {
 
     #[test]
     fn help_is_loom_s_unless_the_schema_has_a_help_property() {
-        assert!(matches!(bind(&issue(), &words(&["--help"]), None, None), Ok(Bound::Help(_))));
-        let t = tool("man", json!({"type": "object", "properties": {"help": {"type": "string"}}}));
+        assert!(matches!(
+            bind(&issue(), &words(&["--help"]), None, None),
+            Ok(Bound::Help(_))
+        ));
+        let t = tool(
+            "man",
+            json!({"type": "object", "properties": {"help": {"type": "string"}}}),
+        );
         let args = call(bind(&t, &words(&["--help", "ls"]), None, None).unwrap());
         assert_eq!(args["help"], json!("ls"));
     }

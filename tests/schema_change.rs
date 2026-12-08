@@ -77,13 +77,21 @@ for line in sys.stdin:
         .expect("schema notice");
     assert_eq!(notice.server, "docs");
     assert!(
-        notice.tools.iter().any(|t| t.spec.input_schema.as_ref().and_then(|s| s["properties"].get("limit")).is_some()),
+        notice.tools.iter().any(|t| t
+            .spec
+            .input_schema
+            .as_ref()
+            .and_then(|s| s["properties"].get("limit"))
+            .is_some()),
         "the notice carries the grown schema, not the one the client already has"
     );
 
     let second = pool.list_all().await;
     let after = second[0].spec.input_schema.clone().unwrap();
-    assert!(after["properties"].get("limit").is_some(), "tools/list after the notice is the new schema");
+    assert!(
+        after["properties"].get("limit").is_some(),
+        "tools/list after the notice is the new schema"
+    );
     assert_ne!(before, after);
 
     pool.shutdown().await;
@@ -169,7 +177,10 @@ server.serve_forever()
         .unwrap();
     use tokio::io::AsyncBufReadExt;
     let mut port = String::new();
-    tokio::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut port).await.unwrap();
+    tokio::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut port)
+        .await
+        .unwrap();
 
     let mut cfg = loom::test_config(&fake);
     let server = &mut cfg.servers[0];
@@ -190,10 +201,12 @@ server.serve_forever()
         .expect("the notice pushed on the GET stream arrives")
         .expect("schema notice");
     assert_eq!(notice.server, "docs");
-    assert!(notice
-        .tools
-        .iter()
-        .any(|t| t.spec.input_schema.as_ref().and_then(|s| s["properties"].get("limit")).is_some()));
+    assert!(notice.tools.iter().any(|t| t
+        .spec
+        .input_schema
+        .as_ref()
+        .and_then(|s| s["properties"].get("limit"))
+        .is_some()));
 
     pool.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

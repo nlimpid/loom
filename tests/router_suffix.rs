@@ -28,13 +28,16 @@ fn stand_in(seen: Arc<Mutex<Vec<String>>>) -> String {
                     };
                     buf.extend_from_slice(&tmp[..n]);
                     loop {
-                        let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { break };
+                        let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            break;
+                        };
                         let head = String::from_utf8_lossy(&buf[..split]).into_owned();
                         let len: usize = head
                             .lines()
                             .find_map(|l| {
                                 let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())?
                             })
                             .unwrap_or(0);
                         let start = split + 4;
@@ -54,12 +57,18 @@ fn stand_in(seen: Arc<Mutex<Vec<String>>>) -> String {
 
 fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, seen: &Mutex<Vec<String>>) {
     if head.starts_with("GET") {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
         return;
     }
     let msg: Value = serde_json::from_str(body).unwrap_or(json!({}));
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+    let name = msg
+        .pointer("/params/name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .to_string();
     if method == "tools/call" {
         seen.lock().unwrap().push(name.clone());
     }
@@ -77,7 +86,8 @@ fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, seen: &Mutex
         _ => json!({}),
     };
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let payload = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
+    let payload =
+        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
         payload.len()
@@ -98,15 +108,28 @@ async fn a_suffixed_router_name_calls_the_tool_it_was_given_to() {
     server.name = "docs".into();
     server.transport = loom::config::Transport::Http;
     server.url = Some(url);
-    let cfg = loom::config::Config { servers: vec![server], ..loom::config::Config::default() };
+    let cfg = loom::config::Config {
+        servers: vec![server],
+        ..loom::config::Config::default()
+    };
     let pool = loom::Pool::start(&cfg, &dir).await;
 
     let listed = pool.list_all().await;
     let names: Vec<_> = listed.iter().map(|t| t.router_name.clone()).collect();
-    assert_eq!(names, vec!["docs__a-b".to_string(), "docs__a-b_2".to_string()], "{listed:?}");
+    assert_eq!(
+        names,
+        vec!["docs__a-b".to_string(), "docs__a-b_2".to_string()],
+        "{listed:?}"
+    );
 
-    let out = pool.call("docs__a-b_2", json!({})).await.expect("the suffixed name is callable");
-    assert_eq!(out["content"][0]["text"], "a-b", "the backend was called as {out}");
+    let out = pool
+        .call("docs__a-b_2", json!({}))
+        .await
+        .expect("the suffixed name is callable");
+    assert_eq!(
+        out["content"][0]["text"], "a-b",
+        "the backend was called as {out}"
+    );
     assert_eq!(seen.lock().unwrap().as_slice(), ["a-b"]);
     pool.shutdown().await;
 }

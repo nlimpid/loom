@@ -8,7 +8,10 @@
 use crate::store::ServerStatus;
 
 pub fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 pub fn page(title: &str, body: &str) -> String {
@@ -56,14 +59,28 @@ pub fn status_page(servers: &[ServerStatus]) -> String {
             "signed-in" => {
                 let tools = server.tools.unwrap_or(0);
                 let expiry = expiry_label(server.expires_at);
-                (format!(r#"<span class="signed-in">signed in, {tools} tools</span> {expiry}"#), format!(r#"<a class="button" href="/login/{name}">Sign in again</a>"#))
+                (
+                    format!(r#"<span class="signed-in">signed in, {tools} tools</span> {expiry}"#),
+                    format!(r#"<a class="button" href="/login/{name}">Sign in again</a>"#),
+                )
             }
-            "pending" => ("waiting for the browser".into(), format!(r#"<a class="button" href="/login/{name}">Open again</a>"#)),
+            "pending" => (
+                "waiting for the browser".into(),
+                format!(r#"<a class="button" href="/login/{name}">Open again</a>"#),
+            ),
             "failed" => {
                 let why = html_escape(server.error.as_deref().unwrap_or("the login failed"));
-                (format!(r#"<span class="failed">failed</span> <span class="muted">{why}</span>"#), format!(r#"<a class="button" href="/login/{name}">Try again</a>"#))
+                (
+                    format!(
+                        r#"<span class="failed">failed</span> <span class="muted">{why}</span>"#
+                    ),
+                    format!(r#"<a class="button" href="/login/{name}">Try again</a>"#),
+                )
             }
-            _ => ("not signed in".into(), format!(r#"<a class="button" href="/login/{name}">Sign in</a>"#)),
+            _ => (
+                "not signed in".into(),
+                format!(r#"<a class="button" href="/login/{name}">Sign in</a>"#),
+            ),
         };
         rows.push_str(&format!(
             r#"<tr><td><div class="name">{name}</div><div class="muted">{url}</div></td><td>{state}</td><td>{action}</td></tr>"#
@@ -84,9 +101,15 @@ fn expiry_label(expires_at: Option<i64>) -> String {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     if at <= now {
-        return format!(r#"<span class="expired">expired {}</span>"#, html_escape(&format_unix(at)));
+        return format!(
+            r#"<span class="expired">expired {}</span>"#,
+            html_escape(&format_unix(at))
+        );
     }
-    format!(r#"<span class="muted">expires {}</span>"#, html_escape(&format_unix(at)))
+    format!(
+        r#"<span class="muted">expires {}</span>"#,
+        html_escape(&format_unix(at))
+    )
 }
 
 fn format_unix(at: i64) -> String {
@@ -102,7 +125,11 @@ fn format_unix(at: i64) -> String {
     let m = mp + if mp < 10 { 3 } else { -9 };
     let y = y + if m <= 2 { 1 } else { 0 };
     let sod = at.rem_euclid(86_400);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", sod / 3_600, (sod % 3_600) / 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        sod / 3_600,
+        (sod % 3_600) / 60
+    )
 }
 
 pub fn done_page(name: &str, tools: i64) -> String {
@@ -126,6 +153,16 @@ pub fn consent_page(url: &str) -> String {
         "loom",
         &format!(
             r#"<p>Open this address to sign in. It is the server's own consent page.</p><p><a class="address" href="{url}" target="_blank" rel="noreferrer">{url}</a></p><p class="muted">Come back to this tab after allowing it.</p><script>setTimeout(()=>location.replace('/'),4000)</script>"#
+        ),
+    )
+}
+
+pub fn error_page(why: &str) -> String {
+    page(
+        "loom",
+        &format!(
+            r#"<p class="failed">{}</p><p><a class="button" href="/">Back</a></p>"#,
+            html_escape(why)
         ),
     )
 }
@@ -166,8 +203,4 @@ mod tests {
         let html = status_page(&[server("signed-in", None)]);
         assert!(html.contains("expiry not reported"), "{html}");
     }
-}
-
-pub fn error_page(why: &str) -> String {
-    page("loom", &format!(r#"<p class="failed">{}</p><p><a class="button" href="/">Back</a></p>"#, html_escape(why)))
 }

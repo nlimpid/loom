@@ -58,7 +58,9 @@ pub fn load(dir: &Path, cfg: &ServerConfig) -> Option<Saved> {
     Some(Saved {
         tools: ListedTools::from_tools(file.tools),
         previous: file.previous.map(ListedTools::from_tools),
-        changed_at: file.changed_at.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
+        changed_at: file
+            .changed_at
+            .map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
     })
 }
 
@@ -94,13 +96,17 @@ pub fn remove(dir: &Path, server: &str) {
 /// Delete the lists of servers `cfg` no longer names. A disabled server is
 /// still named, so its list stays for when it is enabled again.
 pub fn sweep(dir: &Path, cfg: &Config) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let file = entry.path();
         if file.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Some(server) = file.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(server) = file.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
         if cfg.server(server).is_none() {
             remove(dir, server);
         }

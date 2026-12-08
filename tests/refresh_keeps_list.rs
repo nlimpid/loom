@@ -29,13 +29,16 @@ fn stand_in(schema: Arc<Mutex<Vec<&'static str>>>) -> String {
                     };
                     buf.extend_from_slice(&tmp[..n]);
                     loop {
-                        let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { break };
+                        let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            break;
+                        };
                         let head = String::from_utf8_lossy(&buf[..split]).into_owned();
                         let len: usize = head
                             .lines()
                             .find_map(|l| {
                                 let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())?
                             })
                             .unwrap_or(0);
                         let start = split + 4;
@@ -55,13 +58,18 @@ fn stand_in(schema: Arc<Mutex<Vec<&'static str>>>) -> String {
 
 fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, schema: &Mutex<Vec<&str>>) {
     if head.starts_with("GET") {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
         return;
     }
     let msg: serde_json::Value = serde_json::from_str(body).unwrap_or(json!({}));
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let required = schema.lock().unwrap().clone();
-    let properties: serde_json::Map<_, _> = required.iter().map(|k| (k.to_string(), json!({"type": "string"}))).collect();
+    let properties: serde_json::Map<_, _> = required
+        .iter()
+        .map(|k| (k.to_string(), json!({"type": "string"})))
+        .collect();
     let result = match method {
         "initialize" => json!({
             "protocolVersion": "2025-06-18",
@@ -75,7 +83,8 @@ fn answer(stream: &mut std::net::TcpStream, head: &str, body: &str, schema: &Mut
         _ => json!({}),
     };
     let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
-    let payload = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
+    let payload =
+        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
         payload.len()
@@ -100,9 +109,14 @@ async fn a_header_or_env_change_keeps_the_list_and_a_change_across_it_is_announc
     server.name = "docs".into();
     server.transport = loom::config::Transport::Http;
     server.url = Some(url);
-    server.headers.insert("Authorization".into(), "Bearer old".into());
+    server
+        .headers
+        .insert("Authorization".into(), "Bearer old".into());
     server.env.insert("TOKEN".into(), "old".into());
-    let mut cfg = loom::config::Config { servers: vec![server], ..loom::config::Config::default() };
+    let mut cfg = loom::config::Config {
+        servers: vec![server],
+        ..loom::config::Config::default()
+    };
     let pool = loom::Pool::start(&cfg, &dir).await;
     let mut bus = pool.subscribe();
     assert_eq!(required_of(&pool.list_all().await), json!(["q"]));
@@ -111,11 +125,24 @@ async fn a_header_or_env_change_keeps_the_list_and_a_change_across_it_is_announc
     let before = std::fs::read_to_string(&saved).unwrap();
 
     // What a refresh writes: a new bearer, and nothing else about the server.
-    cfg.servers[0].headers.insert("Authorization".into(), "Bearer new".into());
+    cfg.servers[0]
+        .headers
+        .insert("Authorization".into(), "Bearer new".into());
     pool.apply_config(&cfg).await;
-    assert!(saved.exists(), "a header-only change deleted the saved list");
-    assert_eq!(std::fs::read_to_string(&saved).unwrap(), before, "the saved list was rewritten");
-    assert_eq!(required_of(&pool.list_all().await), json!(["q"]), "the cached list was dropped");
+    assert!(
+        saved.exists(),
+        "a header-only change deleted the saved list"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&saved).unwrap(),
+        before,
+        "the saved list was rewritten"
+    );
+    assert_eq!(
+        required_of(&pool.list_all().await),
+        json!(["q"]),
+        "the cached list was dropped"
+    );
 
     // The same for an env-only change, which a token can also ride in.
     cfg.servers[0].env.insert("TOKEN".into(), "new".into());
@@ -126,7 +153,10 @@ async fn a_header_or_env_change_keeps_the_list_and_a_change_across_it_is_announc
     // which a call makes, still announces that.
     *schema.lock().unwrap() = vec!["q", "limit"];
     pool.call("docs__search", json!({"q": "x"})).await.unwrap();
-    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv()).await.expect("no notice").unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(5), bus.recv())
+        .await
+        .expect("no notice")
+        .unwrap();
     assert_eq!(required_of(&notice.tools), json!(["q", "limit"]));
     pool.shutdown().await;
 }

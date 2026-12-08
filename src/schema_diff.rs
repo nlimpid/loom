@@ -44,20 +44,42 @@ pub fn diff(old: &Tool, new: &Tool) -> SchemaDiff {
     let (old_props, new_props) = (properties(old), properties(new));
     let (old_req, new_req) = (required(old), required(new));
     let missing_from = |names: Vec<&String>, other: &Map<String, Value>| -> Vec<String> {
-        names.into_iter().filter(|n| !other.contains_key(*n)).cloned().collect()
+        names
+            .into_iter()
+            .filter(|n| !other.contains_key(*n))
+            .cloned()
+            .collect()
     };
     let mut d = SchemaDiff {
         added: missing_from(new_props.keys().collect(), &old_props),
         removed: missing_from(old_props.keys().collect(), &new_props),
-        required_added: new_req.iter().filter(|n| !old_req.contains(n)).cloned().collect(),
-        required_removed: old_req.iter().filter(|n| !new_req.contains(n)).cloned().collect(),
+        required_added: new_req
+            .iter()
+            .filter(|n| !old_req.contains(n))
+            .cloned()
+            .collect(),
+        required_removed: old_req
+            .iter()
+            .filter(|n| !new_req.contains(n))
+            .cloned()
+            .collect(),
         retyped: old_props
             .iter()
-            .filter(|(n, p)| new_props.get(*n).is_some_and(|q| p.get("type") != q.get("type")))
+            .filter(|(n, p)| {
+                new_props
+                    .get(*n)
+                    .is_some_and(|q| p.get("type") != q.get("type"))
+            })
             .map(|(n, _)| n.clone())
             .collect(),
     };
-    for list in [&mut d.added, &mut d.removed, &mut d.required_added, &mut d.required_removed, &mut d.retyped] {
+    for list in [
+        &mut d.added,
+        &mut d.removed,
+        &mut d.required_added,
+        &mut d.required_removed,
+        &mut d.retyped,
+    ] {
         list.sort();
     }
     d
@@ -76,13 +98,20 @@ pub struct UnknownFlag {
 /// `flag` is the name as typed, with or without `--`. `previous` is the
 /// same tool in the list before the last change, and when that change was.
 /// Names compare in kebab case and are shown as listed, as `bind` does.
-pub fn unknown_flag(flag: &str, current: &Tool, previous: Option<(&Tool, SystemTime)>) -> UnknownFlag {
+pub fn unknown_flag(
+    flag: &str,
+    current: &Tool,
+    previous: Option<(&Tool, SystemTime)>,
+) -> UnknownFlag {
     let typed = flag.trim_start_matches('-');
     let props = properties(current);
 
     if let Some((old, at)) = previous {
         let folded = commands::kebab(typed);
-        if let Some(gone) = properties(old).keys().find(|p| commands::kebab(p) == folded && !props.contains_key(*p)) {
+        if let Some(gone) = properties(old)
+            .keys()
+            .find(|p| commands::kebab(p) == folded && !props.contains_key(*p))
+        {
             return UnknownFlag {
                 message: format!("--{gone} was removed from the schema at {}", clock(at)),
                 suggest: None,
@@ -105,7 +134,11 @@ pub fn unknown_flag(flag: &str, current: &Tool, previous: Option<(&Tool, SystemT
         let all: Vec<String> = props.keys().map(|p| format!("--{p}")).collect();
         format!("--{typed} is not a flag; the flags are {}", all.join(", "))
     };
-    UnknownFlag { message, suggest: None, removed: false }
+    UnknownFlag {
+        message,
+        suggest: None,
+        removed: false,
+    }
 }
 
 fn properties(tool: &Tool) -> Map<String, Value> {
@@ -122,14 +155,23 @@ fn required(tool: &Tool) -> Vec<String> {
         .as_ref()
         .and_then(|s| s.get("required"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 /// `HH:MM UTC`. The daemon's clock and the caller's may not share a zone,
 /// so the zone is said.
 pub fn clock(at: SystemTime) -> String {
-    let secs = at.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) % 86_400;
+    let secs = at
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        % 86_400;
     format!("{:02}:{:02} UTC", secs / 3600, secs % 3600 / 60)
 }
 
@@ -168,7 +210,10 @@ mod tests {
         assert!(diff(&new, &new).is_empty());
         // A tool listed without an inputSchema has no properties.
         let bare: Tool = serde_json::from_value(json!({"name": "search"})).unwrap();
-        assert_eq!(diff(&bare, &new).added, ["cursor", "page", "perPage", "query", "sort"]);
+        assert_eq!(
+            diff(&bare, &new).added,
+            ["cursor", "page", "perPage", "query", "sort"]
+        );
     }
 
     #[test]
@@ -179,7 +224,10 @@ mod tests {
         let new = tool(json!({"properties": {"limits": {}, "query": {}}}));
         let at = UNIX_EPOCH + Duration::from_secs(3 * 86_400 + 14 * 3600 + 2 * 60 + 59);
         let got = unknown_flag("--limit", &new, Some((&old, at)));
-        assert_eq!(got.message, "--limit was removed from the schema at 14:02 UTC");
+        assert_eq!(
+            got.message,
+            "--limit was removed from the schema at 14:02 UTC"
+        );
         assert!(got.removed);
         assert_eq!(got.suggest, None);
         // Without the previous list, it is a near match.
@@ -193,7 +241,10 @@ mod tests {
         let old = tool(json!({"properties": {"maxResults": {}}}));
         let new = tool(json!({"properties": {"query": {}}}));
         let got = unknown_flag("max-results", &new, Some((&old, UNIX_EPOCH)));
-        assert_eq!(got.message, "--maxResults was removed from the schema at 00:00 UTC");
+        assert_eq!(
+            got.message,
+            "--maxResults was removed from the schema at 00:00 UTC"
+        );
     }
 
     #[test]
@@ -201,10 +252,23 @@ mod tests {
         let old = tool(json!({"properties": {"query": {}}}));
         let new = tool(json!({"properties": {"query": {}, "per_page": {}}}));
         let got = unknown_flag("--verbose", &new, Some((&old, UNIX_EPOCH)));
-        assert_eq!(got, UnknownFlag { message: "--verbose is not a flag; the flags are --per_page, --query".into(), suggest: None, removed: false });
+        assert_eq!(
+            got,
+            UnknownFlag {
+                message: "--verbose is not a flag; the flags are --per_page, --query".into(),
+                suggest: None,
+                removed: false
+            }
+        );
         // Two edits is too far for a four-letter flag, one is not.
-        assert_eq!(unknown_flag("--qury", &new, None).suggest.as_deref(), Some("query"));
+        assert_eq!(
+            unknown_flag("--qury", &new, None).suggest.as_deref(),
+            Some("query")
+        );
         assert_eq!(unknown_flag("--qr", &new, None).suggest, None);
-        assert_eq!(unknown_flag("--x", &tool(json!({})), None).message, "--x is not a flag; search takes none");
+        assert_eq!(
+            unknown_flag("--x", &tool(json!({})), None).message,
+            "--x is not a flag; search takes none"
+        );
     }
 }

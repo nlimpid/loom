@@ -139,7 +139,12 @@ impl Connection {
         self.inner.closed.load(Ordering::SeqCst)
     }
 
-    pub async fn request(&self, method: &str, params: Option<Value>, timeout: Duration) -> Result<Value> {
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let id = next_id();
         let msg = Message::request(id.clone(), method, params);
         let raw = serde_json::to_vec(&msg)?;
@@ -159,7 +164,12 @@ impl Connection {
             .await
             .map_err(|_| anyhow!("{}: connection closed", self.server))?;
         let reply = match tokio::time::timeout(timeout, rx).await {
-            Ok(reply) => reply.map_err(|_| anyhow!("{}: connection closed while waiting for {method}", self.server))?,
+            Ok(reply) => reply.map_err(|_| {
+                anyhow!(
+                    "{}: connection closed while waiting for {method}",
+                    self.server
+                )
+            })?,
             // The deadline passed and nobody answered. Drop the pending
             // entry so the worker that still holds the POST does not
             // deliver the reply to a caller that already gave up.
@@ -171,7 +181,11 @@ impl Connection {
                 if let Some(http) = &self.inner.http {
                     http.cancel(&key).await;
                 }
-                return Err(anyhow!("{}: {method} did not answer in {}s", self.server, timeout.as_secs()));
+                return Err(anyhow!(
+                    "{}: {method} did not answer in {}s",
+                    self.server,
+                    timeout.as_secs()
+                ));
             }
         };
         // The worker reports its own failure, a 401 included, through the
@@ -212,7 +226,9 @@ impl Connection {
             )
             .await?;
         // Best-effort. A server that doesn't want the notification still works.
-        let _ = self.notify("notifications/initialized", Some(json!({}))).await;
+        let _ = self
+            .notify("notifications/initialized", Some(json!({})))
+            .await;
         self.inner.ready.notify_one();
         Ok(result)
     }
@@ -227,14 +243,21 @@ impl Connection {
             let page = parse_tool_page(&self.server, &result)?;
             all.extend(page.tools);
             match page.next_cursor {
-                Some(next) if Some(&next) != cursor.as_ref() && !next.is_empty() => cursor = Some(next),
+                Some(next) if Some(&next) != cursor.as_ref() && !next.is_empty() => {
+                    cursor = Some(next)
+                }
                 _ => break,
             }
         }
         Ok(ListedTools::from_tools(all))
     }
 
-    pub async fn call_tool(&self, name: &str, arguments: Value, timeout: Duration) -> Result<Value> {
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         self.request(
             "tools/call",
             Some(json!({"name": name, "arguments": arguments})),
@@ -262,9 +285,16 @@ impl Drop for Connection {
 /// a page that is not a list at all is a failure, so the caller keeps the
 /// list it already had instead of storing an empty one.
 fn parse_tool_page(server: &str, result: &Value) -> Result<ToolList> {
-    let tools = result.get("tools").context(format!("{server}: tools/list returned no tools array"))?;
-    let entries = tools.as_array().with_context(|| format!("{server}: tools/list returned no tools array"))?;
-    let mut page = ToolList { tools: Vec::new(), next_cursor: None };
+    let tools = result
+        .get("tools")
+        .context(format!("{server}: tools/list returned no tools array"))?;
+    let entries = tools
+        .as_array()
+        .with_context(|| format!("{server}: tools/list returned no tools array"))?;
+    let mut page = ToolList {
+        tools: Vec::new(),
+        next_cursor: None,
+    };
     let mut skipped = 0usize;
     for entry in entries {
         match serde_json::from_value::<Tool>(entry.clone()) {
@@ -280,7 +310,10 @@ fn parse_tool_page(server: &str, result: &Value) -> Result<ToolList> {
     if page.tools.is_empty() && skipped > 0 {
         anyhow::bail!("{server}: tools/list had {skipped} tool(s) and none had a name");
     }
-    page.next_cursor = result.get("nextCursor").and_then(|c| c.as_str()).map(str::to_string);
+    page.next_cursor = result
+        .get("nextCursor")
+        .and_then(|c| c.as_str())
+        .map(str::to_string);
     Ok(page)
 }
 
@@ -336,7 +369,11 @@ async fn dial_stdio(
     Ok(conn)
 }
 
-fn spawn_writer(name: String, mut stdin: tokio::process::ChildStdin, mut rx: mpsc::Receiver<Vec<u8>>) {
+fn spawn_writer(
+    name: String,
+    mut stdin: tokio::process::ChildStdin,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
     tokio::spawn(async move {
         while let Some(mut bytes) = rx.recv().await {
             if !bytes.ends_with(b"\n") {
@@ -376,7 +413,12 @@ fn spawn_stdio_reader(
                 Ok(None) | Err(_) => {
                     inner.closed.store(true, Ordering::SeqCst);
                     fail_pending(&inner, anyhow!("{name}: process exited")).await;
-                    let _ = changed.send(SchemaEvent::Closed { server: name.clone(), generation }).await;
+                    let _ = changed
+                        .send(SchemaEvent::Closed {
+                            server: name.clone(),
+                            generation,
+                        })
+                        .await;
                     break;
                 }
             }
@@ -403,7 +445,10 @@ async fn handle_incoming(
     let method = msg.method.as_deref().unwrap_or("");
     if method == "notifications/tools/list_changed" {
         let _ = changed
-            .send(SchemaEvent::Changed { server: name.to_string(), generation })
+            .send(SchemaEvent::Changed {
+                server: name.to_string(),
+                generation,
+            })
             .await;
         return;
     }
@@ -412,10 +457,7 @@ async fn handle_incoming(
         let reply = if method == "ping" {
             crate::protocol::ok(id, json!({}))
         } else {
-            crate::protocol::err(
-                id,
-                crate::protocol::RpcError::method_not_found(method),
-            )
+            crate::protocol::err(id, crate::protocol::RpcError::method_not_found(method))
         };
         if let Ok(bytes) = serde_json::to_vec(&reply) {
             let _ = inner.send.send(bytes).await;
@@ -458,7 +500,14 @@ async fn dial_http(
     let url = cfg.url.clone().context("http server has no url")?;
     let client = http_client()?;
     let session = Arc::new(Mutex::new(None::<String>));
-    let conn = post_worker(cfg, &url, client.clone(), session.clone(), changed.clone(), generation);
+    let conn = post_worker(
+        cfg,
+        &url,
+        client.clone(),
+        session.clone(),
+        changed.clone(),
+        generation,
+    );
     tokio::spawn(standing_get(
         cfg.name.clone(),
         client,
@@ -556,7 +605,11 @@ struct HttpQueueInner {
 impl HttpQueue {
     fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HttpQueueInner { rx, held: VecDeque::new(), closed: false })),
+            inner: Arc::new(Mutex::new(HttpQueueInner {
+                rx,
+                held: VecDeque::new(),
+                closed: false,
+            })),
         }
     }
 
@@ -589,7 +642,9 @@ impl HttpQueue {
         }
         let mut kept = VecDeque::new();
         while let Some(bytes) = inner.held.pop_front() {
-            let id = serde_json::from_slice::<Message>(&bytes).ok().and_then(|m| m.id);
+            let id = serde_json::from_slice::<Message>(&bytes)
+                .ok()
+                .and_then(|m| m.id);
             if id.as_ref().map(id_key).as_deref() == Some(key) {
                 continue;
             }
@@ -601,6 +656,7 @@ impl HttpQueue {
 
 /// Send one POST and hand back whatever it carried. A reply whose caller
 /// already gave up finds no one in `pending`, and is ignored.
+#[allow(clippy::too_many_arguments)]
 async fn post_one(
     client: &reqwest::Client,
     endpoint: &str,
@@ -630,7 +686,9 @@ async fn post_one(
         // next. A notification has no one waiting on it.
         Err(e) => {
             tracing::warn!(server = %name, "http post: {e}");
-            let id = serde_json::from_slice::<Message>(bytes).ok().and_then(|m| m.id);
+            let id = serde_json::from_slice::<Message>(bytes)
+                .ok()
+                .and_then(|m| m.id);
             if let Some(id) = id {
                 let waiting = inner.pending.lock().await.remove(&id_key(&id));
                 if let Some(Pending::Wait(tx)) = waiting {
@@ -693,11 +751,18 @@ async fn finish_http(
     if let Some(sid) = resp_headers.get("mcp-session-id") {
         *session.lock().await = Some(sid.clone());
     }
-    let ctype = resp_headers.get("content-type").map(String::as_str).unwrap_or("");
+    let ctype = resp_headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
     if ctype.contains("text/event-stream") {
-        Ok(HttpReply::Sse(parse_sse(&String::from_utf8_lossy(resp_body))))
+        Ok(HttpReply::Sse(parse_sse(&String::from_utf8_lossy(
+            resp_body,
+        ))))
     } else {
-        Ok(HttpReply::Json(String::from_utf8_lossy(resp_body).into_owned()))
+        Ok(HttpReply::Json(
+            String::from_utf8_lossy(resp_body).into_owned(),
+        ))
     }
 }
 
@@ -705,7 +770,10 @@ async fn finish_http(
 /// challenge in parentheses, so the shape is the same for POST and GET.
 fn refused(status: u16, resp_headers: &HashMap<String, String>, resp_body: &[u8]) -> anyhow::Error {
     let text = String::from_utf8_lossy(resp_body);
-    let challenge = resp_headers.get("www-authenticate").map(String::as_str).unwrap_or("");
+    let challenge = resp_headers
+        .get("www-authenticate")
+        .map(String::as_str)
+        .unwrap_or("");
     if challenge.is_empty() {
         return anyhow!("HTTP {status}: {text}");
     }
@@ -759,7 +827,10 @@ impl SseParser {
             let data = std::mem::take(&mut self.data);
             // An event with no `data:` line is not dispatched.
             if let Some(data) = data.strip_suffix('\n') {
-                out.push_back(SseEvent { event, data: data.to_string() });
+                out.push_back(SseEvent {
+                    event,
+                    data: data.to_string(),
+                });
             }
             return;
         }
@@ -827,10 +898,17 @@ async fn open_events(req: reqwest::RequestBuilder, url: &str) -> Result<Option<E
         let body = resp.bytes().await.unwrap_or_default();
         return Err(refused(status, &headers, &body));
     }
-    if !headers.get("content-type").is_some_and(|c| c.contains("text/event-stream")) {
+    if !headers
+        .get("content-type")
+        .is_some_and(|c| c.contains("text/event-stream"))
+    {
         return Ok(None);
     }
-    Ok(Some(EventStream { resp, parser: SseParser::default(), queued: VecDeque::new() }))
+    Ok(Some(EventStream {
+        resp,
+        parser: SseParser::default(),
+        queued: VecDeque::new(),
+    }))
 }
 
 /// Hand each `message` event to `handle_incoming` until the stream ends.
@@ -877,6 +955,7 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 /// Opened once `initialize` is answered, so it carries the session id.
 /// Reopened when the server closes it, and given up on a 405: that server
 /// has no stream to hold.
+#[allow(clippy::too_many_arguments)]
 async fn standing_get(
     name: String,
     client: reqwest::Client,
@@ -951,7 +1030,14 @@ async fn dial_sse(
     let endpoint = tokio::time::timeout(Duration::from_secs(10), sse_endpoint(&mut events, &url))
         .await
         .map_err(|_| anyhow!("sse: no endpoint event"))??;
-    let conn = post_worker(cfg, &endpoint, client, Arc::new(Mutex::new(None)), changed.clone(), generation);
+    let conn = post_worker(
+        cfg,
+        &endpoint,
+        client,
+        Arc::new(Mutex::new(None)),
+        changed.clone(),
+        generation,
+    );
     let name = cfg.name.clone();
     let inner = conn.inner.clone();
     tokio::spawn(async move {
@@ -966,7 +1052,12 @@ async fn dial_sse(
         // Unlike the Streamable HTTP standing GET, it is not reopened.
         // A shutdown loom asked for (`server_ended == false`) reports nothing.
         if server_ended {
-            let _ = changed.send(SchemaEvent::Closed { server: name.clone(), generation }).await;
+            let _ = changed
+                .send(SchemaEvent::Closed {
+                    server: name.clone(),
+                    generation,
+                })
+                .await;
         }
     });
     Ok(conn)
@@ -1026,8 +1117,17 @@ mod tests {
             assert!(first.is_response() && first.method.is_none());
             assert_eq!(events[1].event, "");
             let second: Message = serde_json::from_str(&events[1].data).unwrap();
-            assert_eq!(second.method.as_deref(), Some("notifications/tools/list_changed"));
-            assert_eq!(events[2], SseEvent { event: "endpoint".into(), data: "/messages?s=1".into() });
+            assert_eq!(
+                second.method.as_deref(),
+                Some("notifications/tools/list_changed")
+            );
+            assert_eq!(
+                events[2],
+                SseEvent {
+                    event: "endpoint".into(),
+                    data: "/messages?s=1".into()
+                }
+            );
         }
     }
 
@@ -1062,7 +1162,9 @@ mod tests {
             name: "echo".into(),
             title: None,
             description: None,
-            input_schema: Some(json!({"type": "object", "properties": {"text": {"type": "string"}}})),
+            input_schema: Some(
+                json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+            ),
             output_schema: None,
             annotations: None,
             meta: None,

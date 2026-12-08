@@ -45,30 +45,46 @@ pub async fn call(pool: &Pool, body: &[u8]) -> (u16, Value) {
         Ok(b) => b,
         Err(e) => return (400, json!({"error": format!("invalid call: {e}")})),
     };
-    let servers: Vec<String> = pool.server_abouts().await.into_iter().map(|(n, _)| n).collect();
+    let servers: Vec<String> = pool
+        .server_abouts()
+        .await
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     let server = match commands::match_name(&body.server, servers.iter().map(String::as_str)) {
         Match::Found(s) => s.to_string(),
         Match::Ambiguous(both) => {
-            return (422, json!({"error": format!("{} could be {}", body.server, both.join(" or ")), "kind": "ambiguous"}))
+            return (
+                422,
+                json!({"error": format!("{} could be {}", body.server, both.join(" or ")), "kind": "ambiguous"}),
+            )
         }
         Match::None => {
-            return (404, json!({"error": format!("no server {}", body.server), "serving": servers}))
+            return (
+                404,
+                json!({"error": format!("no server {}", body.server), "serving": servers}),
+            )
         }
     };
     let mut relisted = false;
     loop {
         let tools = match pool.server_tools(&server, relisted).await {
             Ok(t) => t,
-            Err(e) => return (502, json!({"error": format!("{server}: tools/list failed: {e}")})),
+            Err(e) => {
+                return (
+                    502,
+                    json!({"error": format!("{server}: tools/list failed: {e}")}),
+                )
+            }
         };
         // Read after the list, so a re-list that found the change has
         // already kept the list before it.
         let previous = pool.previous(&server).await;
         let refusal = match find(&server, &tools, &body.tool) {
             Ok(tool) => {
-                let before = previous
-                    .as_ref()
-                    .and_then(|(old, at)| Some((old.tools.iter().find(|t| t.name == tool.tool)?, *at)));
+                let before = previous.as_ref().and_then(|(old, at)| {
+                    Some((old.tools.iter().find(|t| t.name == tool.tool)?, *at))
+                });
                 match commands::bind(tool, &body.argv, body.json.as_ref(), before) {
                     Ok(Bound::Help(text)) => return (200, json!({"help": text})),
                     Ok(Bound::Call { arguments, output }) => {
@@ -95,15 +111,26 @@ pub async fn call(pool: &Pool, body: &[u8]) -> (u16, Value) {
     }
 }
 
-fn find<'a>(server: &str, tools: &'a [ExposedTool], typed: &str) -> Result<&'a ExposedTool, (u16, Value)> {
+fn find<'a>(
+    server: &str,
+    tools: &'a [ExposedTool],
+    typed: &str,
+) -> Result<&'a ExposedTool, (u16, Value)> {
     match commands::match_name(typed, tools.iter().map(|t| t.tool.as_str())) {
         Match::Found(name) => Ok(tools.iter().find(|t| t.tool == name).unwrap()),
-        Match::Ambiguous(both) => {
-            Err((422, json!({"error": format!("{typed} could be {}", both.join(" or ")), "kind": "ambiguous"})))
-        }
+        Match::Ambiguous(both) => Err((
+            422,
+            json!({"error": format!("{typed} could be {}", both.join(" or ")), "kind": "ambiguous"}),
+        )),
         Match::None => {
-            let serving: Vec<String> = tools.iter().map(|t| format!("{} {}", t.server, t.tool)).collect();
-            Err((404, json!({"error": format!("{server} has no tool {typed}"), "serving": serving})))
+            let serving: Vec<String> = tools
+                .iter()
+                .map(|t| format!("{} {}", t.server, t.tool))
+                .collect();
+            Err((
+                404,
+                json!({"error": format!("{server} has no tool {typed}"), "serving": serving}),
+            ))
         }
     }
 }

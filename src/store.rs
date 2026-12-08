@@ -58,9 +58,12 @@ impl Store {
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.execute_batch("ALTER TABLE servers ADD COLUMN redirect TEXT;").ok();
-        conn.execute_batch("ALTER TABLE servers ADD COLUMN expires_at INTEGER;").ok();
-        conn.execute_batch("ALTER TABLE servers ADD COLUMN token_endpoint TEXT;").ok();
+        conn.execute_batch("ALTER TABLE servers ADD COLUMN redirect TEXT;")
+            .ok();
+        conn.execute_batch("ALTER TABLE servers ADD COLUMN expires_at INTEGER;")
+            .ok();
+        conn.execute_batch("ALTER TABLE servers ADD COLUMN token_endpoint TEXT;")
+            .ok();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS servers (
                 name TEXT PRIMARY KEY,
@@ -110,6 +113,7 @@ impl Store {
 
     /// The callback landed and the token worked. Writes the bearer header
     /// into `loom.json` and the same fact into the database.
+    #[allow(clippy::too_many_arguments)]
     pub fn signed_in(
         &self,
         cfg_path: &Path,
@@ -128,7 +132,9 @@ impl Store {
             .iter_mut()
             .find(|s| s.name == name)
             .with_context(|| format!("no server {name} in {}", cfg_path.display()))?;
-        server.headers.insert("Authorization".into(), format!("Bearer {access_token}"));
+        server
+            .headers
+            .insert("Authorization".into(), format!("Bearer {access_token}"));
         config::save(cfg_path, &cfg)?;
         let at = now();
         self.conn.execute(
@@ -137,7 +143,17 @@ impl Store {
                  tools = ?5, error = NULL, signed_in_at = ?6, updated_at = ?6, expires_at = ?7,
                  token_endpoint = ?8, client_id = COALESCE(NULLIF(client_id, ''), ?9)
              WHERE name = ?1",
-            params![name, access_token, refresh_token, scope, tools, at, expires_at, token_endpoint, client_id],
+            params![
+                name,
+                access_token,
+                refresh_token,
+                scope,
+                tools,
+                at,
+                expires_at,
+                token_endpoint,
+                client_id
+            ],
         )?;
         Ok(())
     }
@@ -151,7 +167,8 @@ impl Store {
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM servers WHERE name = ?1", params![name])?;
+        self.conn
+            .execute("DELETE FROM servers WHERE name = ?1", params![name])?;
         Ok(())
     }
 
@@ -159,7 +176,9 @@ impl Store {
     /// only valid for the redirect it named at registration, so a login
     /// whose callback moved has to register again.
     pub fn client(&self, name: &str) -> Result<Option<(String, Option<String>)>> {
-        let mut stmt = self.conn.prepare("SELECT client_id, redirect FROM servers WHERE name = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT client_id, redirect FROM servers WHERE name = ?1")?;
         let mut rows = stmt.query(params![name])?;
         match rows.next()? {
             Some(row) => Ok(Some((row.get(0)?, row.get(1)?))),
@@ -184,7 +203,9 @@ impl Store {
 
         match (client_id, refresh_token, token_endpoint) {
             (Some(client_id), Some(refresh_token), Some(token_endpoint))
-                if !client_id.is_empty() && !refresh_token.is_empty() && !token_endpoint.is_empty() =>
+                if !client_id.is_empty()
+                    && !refresh_token.is_empty()
+                    && !token_endpoint.is_empty() =>
             {
                 Ok(Some(RefreshGrant {
                     client_id,
@@ -198,7 +219,9 @@ impl Store {
     }
 
     pub fn client_id(&self, name: &str) -> Result<Option<String>> {
-        let mut stmt = self.conn.prepare("SELECT client_id FROM servers WHERE name = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT client_id FROM servers WHERE name = ?1")?;
         let mut rows = stmt.query(params![name])?;
         match rows.next()? {
             Some(row) => Ok(row.get(0)?),
@@ -252,7 +275,10 @@ pub fn unix_now() -> i64 {
 }
 
 fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -265,7 +291,10 @@ mod tests {
         let mut server = ServerConfig::blank();
         server.name = "linear".into();
         server.url = Some("http://127.0.0.1:9/mcp".into());
-        let cfg = Config { servers: vec![server], ..Config::default() };
+        let cfg = Config {
+            servers: vec![server],
+            ..Config::default()
+        };
         config::save(&cfg_path, &cfg).unwrap();
         let store = Store::open(&dir.join("loom.db")).unwrap();
         store.added("linear", "http://127.0.0.1:9/mcp").unwrap();
@@ -280,7 +309,9 @@ mod tests {
         let (store, cfg_path) = fixture(&dir);
 
         assert_eq!(store.status("linear").unwrap().unwrap().auth, "needed");
-        store.pending("linear", "client-1", "http://127.0.0.1:9/callback").unwrap();
+        store
+            .pending("linear", "client-1", "http://127.0.0.1:9/callback")
+            .unwrap();
         assert_eq!(store.status("linear").unwrap().unwrap().auth, "pending");
 
         store
@@ -307,7 +338,10 @@ mod tests {
         assert_eq!(grant.token_endpoint, "http://127.0.0.1:9/token");
 
         let cfg = config::load(&cfg_path).unwrap();
-        assert_eq!(Store::configured_bearer(&cfg, "linear").as_deref(), Some("access-1"));
+        assert_eq!(
+            Store::configured_bearer(&cfg, "linear").as_deref(),
+            Some("access-1")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

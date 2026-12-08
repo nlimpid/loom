@@ -167,7 +167,9 @@ impl Front {
                 let _ = write_response(&mut writer, 413, &[], b"body too large").await;
                 break;
             }
-            let Some(header_end) = find_header_end(&buf) else { continue };
+            let Some(header_end) = find_header_end(&buf) else {
+                continue;
+            };
             let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
             let (method, request_target, headers) = parse_request(&head);
             let len = content_length(&headers);
@@ -177,11 +179,21 @@ impl Front {
             }
             let body = buf[header_end + 4..total].to_vec();
             buf.drain(..total);
-            self.dispatch(&mut writer, local, peer.ip(), &method, &request_target, &headers, &body).await?;
+            self.dispatch(
+                &mut writer,
+                local,
+                peer.ip(),
+                &method,
+                &request_target,
+                &headers,
+                &body,
+            )
+            .await?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &self,
         writer: &mut tokio::net::tcp::WriteHalf<'_>,
@@ -196,23 +208,43 @@ impl Front {
         if path == "/api/call" {
             // Always the token, loopback or not: a page in a browser can
             // reach 127.0.0.1, and this route runs tools.
-            let sent = headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).map(str::trim);
+            let sent = headers
+                .get("authorization")
+                .and_then(|a| a.strip_prefix("Bearer "))
+                .map(str::trim);
             let (status, payload) = if method != "POST" {
                 (405, json!({"error": "POST /api/call"}))
-            } else if !matches!((sent, self.token.as_deref()), (Some(sent), Some(token)) if same_secret(sent.as_bytes(), token.as_bytes())) {
-                (401, json!({"error": format!("missing or wrong token; the daemon's token is in {}", crate::config::token_path().display())}))
+            } else if !matches!((sent, self.token.as_deref()), (Some(sent), Some(token)) if same_secret(sent.as_bytes(), token.as_bytes()))
+            {
+                (
+                    401,
+                    json!({"error": format!("missing or wrong token; the daemon's token is in {}", crate::config::token_path().display())}),
+                )
             } else {
                 crate::control::call(&self.pool, body).await
             };
             let body = serde_json::to_vec(&payload)?;
-            return write_response(writer, status, &[("content-type", "application/json")], &body).await;
+            return write_response(
+                writer,
+                status,
+                &[("content-type", "application/json")],
+                &body,
+            )
+            .await;
         }
         if path == "/mcp" || path == "/mcp/" {
             let public = public_origin();
-            let token = if self.lan { self.token.as_deref() } else { None };
+            let token = if self.lan {
+                self.token.as_deref()
+            } else {
+                None
+            };
             if let Err(status) = guard(method, headers, local.port(), token, public.as_deref()) {
-                let extra: &[(&str, &str)] =
-                    if status == 401 { &[("www-authenticate", "Bearer")] } else { &[] };
+                let extra: &[(&str, &str)] = if status == 401 {
+                    &[("www-authenticate", "Bearer")]
+                } else {
+                    &[]
+                };
                 return write_response(writer, status, extra, refusal(status).as_bytes()).await;
             }
         } else {
@@ -225,20 +257,43 @@ impl Front {
                 // random state and PKCE verifier this daemon handed out.
                 if path != "/callback" {
                     let public = public_origin();
-                    match page_guard(peer, headers, &query, self.token.as_deref(), public.as_deref()) {
+                    match page_guard(
+                        peer,
+                        headers,
+                        &query,
+                        self.token.as_deref(),
+                        public.as_deref(),
+                    ) {
                         Err(status) => {
-                            return write_response(writer, status, &[], page_refusal(status).as_bytes()).await;
+                            return write_response(
+                                writer,
+                                status,
+                                &[],
+                                page_refusal(status).as_bytes(),
+                            )
+                            .await;
                         }
                         // The token came in the address. Keep it in a cookie
                         // and send the browser to the same page without it,
                         // so it is not left in history or in later links.
                         Ok(true) => {
-                            let secure = if public.as_deref().is_some_and(|o| o.starts_with("https:")) { "; Secure" } else { "" };
+                            let secure =
+                                if public.as_deref().is_some_and(|o| o.starts_with("https:")) {
+                                    "; Secure"
+                                } else {
+                                    ""
+                                };
                             let cookie = format!(
                                 "{PAGE_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict{secure}",
                                 self.token.as_deref().unwrap_or("")
                             );
-                            return write_response(writer, 303, &[("location", path), ("set-cookie", &cookie)], b"").await;
+                            return write_response(
+                                writer,
+                                303,
+                                &[("location", path), ("set-cookie", &cookie)],
+                                b"",
+                            )
+                            .await;
                         }
                         Ok(false) => {}
                     }
@@ -285,7 +340,9 @@ impl Front {
         writer.write_all(b": loom\n\n").await?;
         while let Some(note) = rx.recv().await {
             let data = serde_json::to_string(&note).unwrap_or_default();
-            writer.write_all(format!("event: message\ndata: {data}\n\n").as_bytes()).await?;
+            writer
+                .write_all(format!("event: message\ndata: {data}\n\n").as_bytes())
+                .await?;
             writer.flush().await?;
         }
         Ok(())
@@ -313,7 +370,8 @@ impl Front {
             if msg.method.as_deref() == Some("notifications/initialized") {
                 self.mark_initialized(&session_id).await;
             }
-            return write_response(writer, 202, &[(SESSION_HEADER, session_id.as_str())], b"").await;
+            return write_response(writer, 202, &[(SESSION_HEADER, session_id.as_str())], b"")
+                .await;
         }
         let id = msg.id.clone().unwrap_or(Value::Null);
         let method = msg.method.clone().unwrap_or_default();
@@ -342,11 +400,22 @@ impl Front {
             // Nobody is reading this session's stream. Drain so fanout's
             // try_send doesn't fill the buffer forever.
             tokio::spawn(async move { while rx.recv().await.is_some() {} });
-            sessions.insert(id.to_string(), Session { tx, initialized: true });
+            sessions.insert(
+                id.to_string(),
+                Session {
+                    tx,
+                    initialized: true,
+                },
+            );
         }
     }
 
-    async fn handle(&self, _session: &str, method: &str, params: Option<Value>) -> Result<Value, RpcError> {
+    async fn handle(
+        &self,
+        _session: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
         match method {
             "initialize" => {
                 let client_version = params
@@ -423,7 +492,11 @@ impl Front {
     async fn login_html(&self, path: &str, query: &HashMap<String, String>) -> String {
         let store = match Store::open(&self.store_path) {
             Ok(store) => store,
-            Err(e) => return login_page::error_page(&format!("the login database could not be opened: {e}")),
+            Err(e) => {
+                return login_page::error_page(&format!(
+                    "the login database could not be opened: {e}"
+                ))
+            }
         };
         if path == "/" {
             return match store.statuses() {
@@ -455,7 +528,12 @@ impl Front {
             let error = query.get("error").map(String::as_str);
             return match flow.complete(&self.store_path, code, state, error).await {
                 Ok(name) => {
-                    let tools = store.status(&name).ok().flatten().and_then(|s| s.tools).unwrap_or(0);
+                    let tools = store
+                        .status(&name)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.tools)
+                        .unwrap_or(0);
                     login_page::done_page(&name, tools)
                 }
                 Err(e) => login_page::error_page(&e.to_string()),
@@ -524,7 +602,9 @@ fn guard(
             let loopback = ["127.0.0.1", "localhost", "[::1]"]
                 .iter()
                 .any(|name| host == format!("{name}:{port}"));
-            let public = public_origin.and_then(|o| o.split_once("://")).map(|(_, authority)| authority);
+            let public = public_origin
+                .and_then(|o| o.split_once("://"))
+                .map(|(_, authority)| authority);
             if !loopback && Some(host.as_str()) != public {
                 return Err(403);
             }
@@ -542,7 +622,13 @@ fn guard(
     if method == "POST" {
         let media = headers
             .get("content-type")
-            .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .map(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
             .unwrap_or_default();
         if media != "application/json" {
             return Err(415);
@@ -571,12 +657,17 @@ fn page_guard(
     if public_origin.is_none() {
         let loopback = match peer {
             std::net::IpAddr::V4(ip) => ip.is_loopback(),
-            std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(ip.is_loopback(), |v4| v4.is_loopback()),
+            std::net::IpAddr::V6(ip) => ip
+                .to_ipv4_mapped()
+                .map_or(ip.is_loopback(), |v4| v4.is_loopback()),
         };
         return if loopback { Ok(false) } else { Err(403) };
     }
     let Some(token) = token else { return Err(401) };
-    if query.get("token").is_some_and(|t| same_secret(t.as_bytes(), token.as_bytes())) {
+    if query
+        .get("token")
+        .is_some_and(|t| same_secret(t.as_bytes(), token.as_bytes()))
+    {
         return Ok(true);
     }
     let cookie = headers
@@ -600,7 +691,9 @@ fn page_refusal(status: u16) -> &'static str {
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(origin) else { return false };
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
     matches!(url.scheme(), "http" | "https")
         && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
@@ -633,7 +726,11 @@ pub fn public_origin() -> Option<String> {
 /// `0.0.0.0`, which a redirect cannot target, so that becomes loopback.
 fn listen_host() -> String {
     let cfg = crate::config::load(&crate::config::config_path()).unwrap_or_default();
-    let host = if cfg.host == "0.0.0.0" { "127.0.0.1" } else { &cfg.host };
+    let host = if cfg.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        &cfg.host
+    };
     format!("{host}:{}", cfg.port)
 }
 
@@ -655,7 +752,10 @@ pub async fn serve_stdio(pool: Arc<Pool>) -> anyhow::Result<()> {
         let (tx, rx) = mpsc::channel(32);
         front.sessions.lock().await.insert(
             session.clone(),
-            Session { tx, initialized: true },
+            Session {
+                tx,
+                initialized: true,
+            },
         );
         rx
     };
@@ -715,7 +815,10 @@ fn parse_request(head: &str) -> (String, String, HashMap<String, String>) {
 }
 
 fn content_length(headers: &HashMap<String, String>) -> usize {
-    headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)
+    headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 async fn write_json(
@@ -771,6 +874,15 @@ mod tests {
         assert_eq!(allowed("::ffff:192.168.1.20"), Err(403));
         // The token does not open the page to the LAN.
         let query = HashMap::from([("token".to_string(), "t".to_string())]);
-        assert_eq!(page_guard("192.168.1.20".parse().unwrap(), &none, &query, Some("t"), None), Err(403));
+        assert_eq!(
+            page_guard(
+                "192.168.1.20".parse().unwrap(),
+                &none,
+                &query,
+                Some("t"),
+                None
+            ),
+            Err(403)
+        );
     }
 }

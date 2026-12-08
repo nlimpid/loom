@@ -12,7 +12,9 @@ use serde_json::json;
 
 fn post(addr: &str, body: &serde_json::Value) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let bytes = serde_json::to_vec(body).unwrap();
     let req = format!(
         "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -29,7 +31,10 @@ fn post(addr: &str, body: &serde_json::Value) -> (u16, String, String) {
     loop {
         let n = match stream.read(&mut tmp) {
             Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
                 break;
             }
             Err(e) => panic!("read: {e}"),
@@ -45,7 +50,8 @@ fn post(addr: &str, body: &serde_json::Value) -> (u16, String, String) {
                     .lines()
                     .find_map(|l| {
                         let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
                     })
                     .unwrap_or(0);
                 header_end = Some(pos);
@@ -59,11 +65,19 @@ fn post(addr: &str, body: &serde_json::Value) -> (u16, String, String) {
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or(("", &text));
-    let status: u16 = head.split_whitespace().nth(1).unwrap_or("0").parse().unwrap_or(0);
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
     let session = head
         .lines()
         .find_map(|l| {
-            l.split_once(':').and_then(|(k, v)| k.eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string()))
+            l.split_once(':').and_then(|(k, v)| {
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_string())
+            })
         })
         .unwrap_or_default();
     (status, session, body.to_string())
@@ -113,11 +127,18 @@ for line in sys.stdin:
     // Accept on a plain thread. A spawned tokio task in this test was not
     // polled before the client gave up, so the request never arrived.
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         for _ in 0..8 {
-            let Ok((socket, _)) = listener.accept() else { break };
+            let Ok((socket, _)) = listener.accept() else {
+                break;
+            };
             socket.set_nonblocking(true).ok();
-            let socket = rt.block_on(async { tokio::net::TcpStream::from_std(socket) }).expect("from_std");
+            let socket = rt
+                .block_on(async { tokio::net::TcpStream::from_std(socket) })
+                .expect("from_std");
             let front = front2.clone();
             rt.block_on(front.handle_conn_pub(socket)).ok();
         }
@@ -129,15 +150,24 @@ for line in sys.stdin:
     assert_eq!(status, 200, "body={body:?}");
     let init: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
     assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("docs"));
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("docs"));
 
-    let (status, _, body) = post(&addr, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    let (status, _, body) = post(
+        &addr,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    );
     assert_eq!(status, 200, "{body}");
     let list: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "docs__echo");
-    assert_eq!(tools[0]["inputSchema"]["properties"]["text"]["type"], "string");
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["text"]["type"],
+        "string"
+    );
 
     let (status, _, body) = post(
         &addr,

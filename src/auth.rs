@@ -90,14 +90,25 @@ impl LoginFlow {
             .timeout(Duration::from_secs(20))
             .build()
             .context("login client")?;
-        Ok(Self { http, pending: tokio::sync::Mutex::new(Vec::new()) })
+        Ok(Self {
+            http,
+            pending: tokio::sync::Mutex::new(Vec::new()),
+        })
     }
 
     /// Register if this server has no client yet, and build the consent
     /// URL. The database moves to `pending` before the browser opens.
-    pub async fn begin(&self, store_path: &std::path::Path, name: &str, redirect: &str) -> Result<Login> {
+    pub async fn begin(
+        &self,
+        store_path: &std::path::Path,
+        name: &str,
+        redirect: &str,
+    ) -> Result<Login> {
         let cfg = config::load(&config::config_path())?;
-        let server = cfg.server(name).with_context(|| format!("no server {name}"))?.clone();
+        let server = cfg
+            .server(name)
+            .with_context(|| format!("no server {name}"))?
+            .clone();
         let resource = server.url.clone().context("login needs an http server")?;
         let (meta, scopes) = discover(&self.http, &resource).await?;
         // Opened after the await. A connection is not `Send`, and this
@@ -143,7 +154,10 @@ impl LoginFlow {
             token_endpoint: meta.token_endpoint,
             client_id,
         });
-        Ok(Login { url: url.to_string(), redirect: redirect.to_string() })
+        Ok(Login {
+            url: url.to_string(),
+            redirect: redirect.to_string(),
+        })
     }
 
     /// The browser came back. A wrong `state` is not the login we started.
@@ -212,12 +226,16 @@ async fn discover(http: &reqwest::Client, resource: &str) -> Result<(ServerMetad
 }
 
 async fn get_json<T: for<'de> Deserialize<'de>>(http: &reqwest::Client, url: &str) -> Result<T> {
-    let resp = http.get(url).send().await.with_context(|| format!("GET {url}"))?;
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         anyhow::bail!("{url} returned {status}");
     }
-    Ok(resp.json().await.with_context(|| format!("reading {url}"))?)
+    resp.json().await.with_context(|| format!("reading {url}"))
 }
 
 async fn register(http: &reqwest::Client, endpoint: &str, redirect: &str) -> Result<String> {
@@ -266,7 +284,11 @@ async fn exchange(http: &reqwest::Client, pending: &Pending, code: &str) -> Resu
     Ok(resp.json().await?)
 }
 
-async fn list_tools(http: &reqwest::Client, resource: &str, access_token: &str) -> Result<Vec<String>> {
+async fn list_tools(
+    http: &reqwest::Client,
+    resource: &str,
+    access_token: &str,
+) -> Result<Vec<String>> {
     let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     let resp = http
         .post(resource)
@@ -282,11 +304,12 @@ async fn list_tools(http: &reqwest::Client, resource: &str, access_token: &str) 
         anyhow::bail!("tools/list {status}: {text}");
     }
     let text = resp.text().await?;
-    let json: serde_json::Value = if let Some(data) = text.lines().find_map(|l| l.strip_prefix("data:")) {
-        serde_json::from_str(data.trim())?
-    } else {
-        serde_json::from_str(&text)?
-    };
+    let json: serde_json::Value =
+        if let Some(data) = text.lines().find_map(|l| l.strip_prefix("data:")) {
+            serde_json::from_str(data.trim())?
+        } else {
+            serde_json::from_str(&text)?
+        };
     let tools = json["result"]["tools"]
         .as_array()
         .context("tools/list did not return a tools array")?
@@ -306,7 +329,10 @@ fn resource_metadata_url(resource: &str) -> Result<String> {
 }
 
 fn metadata_url(issuer: &str) -> String {
-    format!("{}/.well-known/oauth-authorization-server", issuer.trim_end_matches('/'))
+    format!(
+        "{}/.well-known/oauth-authorization-server",
+        issuer.trim_end_matches('/')
+    )
 }
 
 /// How close to `expires_at` a call should refresh first. Refreshing only
@@ -337,7 +363,10 @@ pub struct Refreshed {
 /// must save `refresh_token` from the result and not reuse the one it
 /// posted. A refusal is the caller's to record: this does not touch the
 /// database, so two callers cannot both decide the grant is dead.
-pub async fn refresh(http: &reqwest::Client, grant: &crate::store::RefreshGrant) -> Result<Refreshed> {
+pub async fn refresh(
+    http: &reqwest::Client,
+    grant: &crate::store::RefreshGrant,
+) -> Result<Refreshed> {
     let body = [
         ("grant_type", "refresh_token"),
         ("refresh_token", grant.refresh_token.as_str()),
@@ -357,7 +386,9 @@ pub async fn refresh(http: &reqwest::Client, grant: &crate::store::RefreshGrant)
     let token: TokenResponse = resp.json().await.context("reading the refresh response")?;
     Ok(Refreshed {
         access_token: token.access_token,
-        refresh_token: token.refresh_token.unwrap_or_else(|| grant.refresh_token.clone()),
+        refresh_token: token
+            .refresh_token
+            .unwrap_or_else(|| grant.refresh_token.clone()),
         scope: token.scope,
         expires_at: expires_at_from(token.expires_in),
     })
@@ -411,8 +442,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_refresh_posts_the_grant_and_keeps_an_unrotated_refresh_token() {
-        let (url, hits) = token_endpoint(200, r#"{"access_token":"access-2","expires_in":3600}"#).await;
-        let got = refresh(&reqwest::Client::new(), &grant(&url)).await.unwrap();
+        let (url, hits) =
+            token_endpoint(200, r#"{"access_token":"access-2","expires_in":3600}"#).await;
+        let got = refresh(&reqwest::Client::new(), &grant(&url))
+            .await
+            .unwrap();
         assert_eq!(got.access_token, "access-2");
         assert_eq!(got.refresh_token, "refresh-1");
         assert!(got.expires_at.is_some());
@@ -429,28 +463,38 @@ mod tests {
             r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}"#,
         )
         .await;
-        let got = refresh(&reqwest::Client::new(), &grant(&url)).await.unwrap();
+        let got = refresh(&reqwest::Client::new(), &grant(&url))
+            .await
+            .unwrap();
         assert_eq!(got.refresh_token, "refresh-2");
     }
 
     #[tokio::test]
     async fn a_refused_refresh_names_the_status_and_the_error() {
         let (url, _) = token_endpoint(400, r#"{"error":"invalid_grant"}"#).await;
-        let err = refresh(&reqwest::Client::new(), &grant(&url)).await.unwrap_err().to_string();
+        let err = refresh(&reqwest::Client::new(), &grant(&url))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("400"), "{err}");
         assert!(err.contains("invalid_grant"), "{err}");
     }
 
     /// One POST, answered with a fixed status and body. The body of the
     /// request is kept so a test can see the form that was posted.
-    async fn token_endpoint(status: u16, body: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+    async fn token_endpoint(
+        status: u16,
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let hits = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let recorded = hits.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let Ok((mut stream, _)) = listener.accept().await else { return };
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
             let mut buf = vec![0u8; 4096];
             let n = stream.read(&mut buf).await.unwrap_or(0);
             let text = String::from_utf8_lossy(&buf[..n]);

@@ -29,7 +29,8 @@ use loom::store::Store;
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "loom=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "loom=info".into()),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -64,7 +65,7 @@ async fn main() -> Result<()> {
                 }
             };
             if words.help && words.server.is_empty() {
-                println!("{}", CALL_HELP);
+                println!("{CALL_HELP}");
                 return Ok(());
             }
             std::process::exit(call(words))
@@ -99,12 +100,18 @@ async fn serve(addr: Option<String>, lan: bool, stdio: bool) -> Result<()> {
         return server::serve_stdio(pool).await;
     }
     let listen = cfg.listen_addr();
-    eprintln!("loom serving {} server(s) at http://{listen}/mcp", cfg.enabled().count());
+    eprintln!(
+        "loom serving {} server(s) at http://{listen}/mcp",
+        cfg.enabled().count()
+    );
     let token = config::load_or_create_token()?;
     let front = if cli::is_loopback(&cfg.host) {
         server::Front::local(pool, token)
     } else {
-        eprintln!("listening beyond loopback: /mcp requires the token in {}", config::token_path().display());
+        eprintln!(
+            "listening beyond loopback: /mcp requires the token in {}",
+            config::token_path().display()
+        );
         server::Front::lan(pool, token)
     };
     front.serve(&listen).await
@@ -153,7 +160,13 @@ fn servers(cmd: ServerCmd) -> Result<()> {
             }
             Ok(())
         }
-        ServerCmd::Add { name, about, env, cwd, command } => {
+        ServerCmd::Add {
+            name,
+            about,
+            env,
+            cwd,
+            command,
+        } => {
             if command.is_empty() {
                 anyhow::bail!("usage: loom server add <name> -- <command> [args…]");
             }
@@ -175,7 +188,13 @@ fn servers(cmd: ServerCmd) -> Result<()> {
             println!("added. a running daemon reloads on its own.");
             Ok(())
         }
-        ServerCmd::AddUrl { name, url, transport, about, headers } => {
+        ServerCmd::AddUrl {
+            name,
+            url,
+            transport,
+            about,
+            headers,
+        } => {
             let server = ServerConfig {
                 name,
                 enabled: true,
@@ -235,7 +254,14 @@ usage: loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flag
 exit codes: 0 done, 1 the tool reported an error, 2 refused, 3 daemon or backend unreachable";
 
 fn call(words: cli::CallWords) -> i32 {
-    let cli::CallWords { json, output, help, server, tool, mut argv } = words;
+    let cli::CallWords {
+        json,
+        output,
+        help,
+        server,
+        tool,
+        mut argv,
+    } = words;
     if help {
         // `--help` before the server name is loom's; send it as the tool's.
         argv.push("--help".into());
@@ -251,7 +277,10 @@ fn call(words: cli::CallWords) -> i32 {
     let token = match std::fs::read_to_string(config::token_path()) {
         Ok(t) => t.trim().to_string(),
         Err(_) => {
-            eprintln!("loom: no token at {}; is the daemon running? start it with `loom serve`", config::token_path().display());
+            eprintln!(
+                "loom: no token at {}; is the daemon running? start it with `loom serve`",
+                config::token_path().display()
+            );
             return 3;
         }
     };
@@ -265,11 +294,17 @@ fn call(words: cli::CallWords) -> i32 {
     let (status, reply) = match post_json(&listen_of(&cfg), "/api/call", &token, &body, timeout) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("loom: the daemon at {} did not answer: {e}", listen_of(&cfg));
+            eprintln!(
+                "loom: the daemon at {} did not answer: {e}",
+                listen_of(&cfg)
+            );
             return 3;
         }
     };
-    let error = reply.get("error").and_then(|e| e.as_str()).unwrap_or("the daemon refused the call");
+    let error = reply
+        .get("error")
+        .and_then(|e| e.as_str())
+        .unwrap_or("the daemon refused the call");
     match status {
         200 => {}
         401 => {
@@ -282,7 +317,11 @@ fn call(words: cli::CallWords) -> i32 {
         }
         _ => {
             eprintln!("loom: {error}");
-            if let Some(serving) = reply.get("serving").and_then(|s| s.as_array()).filter(|s| !s.is_empty()) {
+            if let Some(serving) = reply
+                .get("serving")
+                .and_then(|s| s.as_array())
+                .filter(|s| !s.is_empty())
+            {
                 let names: Vec<&str> = serving.iter().filter_map(|s| s.as_str()).collect();
                 eprintln!("serving: {}", names.join(", "));
             }
@@ -293,11 +332,24 @@ fn call(words: cli::CallWords) -> i32 {
         println!("{help}");
         return 0;
     }
-    let result = reply.get("result").cloned().unwrap_or(serde_json::Value::Null);
-    let failed = result.get("isError").and_then(|e| e.as_bool()).unwrap_or(false);
-    let output = reply.get("output").and_then(|o| o.as_str()).map(str::to_string).or(output);
+    let result = reply
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let failed = result
+        .get("isError")
+        .and_then(|e| e.as_bool())
+        .unwrap_or(false);
+    let output = reply
+        .get("output")
+        .and_then(|o| o.as_str())
+        .map(str::to_string)
+        .or(output);
     if output.as_deref() == Some("json") {
-        println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).unwrap_or_default()
+        );
     } else {
         let text = result_text(&result);
         if failed {
@@ -326,11 +378,21 @@ fn read_json_arg(arg: &str) -> Result<serde_json::Value> {
 fn result_text(result: &serde_json::Value) -> String {
     let mut lines = Vec::new();
     let mut any_text = false;
-    for item in result.get("content").and_then(|c| c.as_array()).into_iter().flatten() {
+    for item in result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+    {
         match item.get("type").and_then(|t| t.as_str()) {
             Some("text") => {
                 any_text = true;
-                lines.push(item.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string());
+                lines.push(
+                    item.get("text")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                );
             }
             kind => {
                 let kind = kind.unwrap_or("unknown");
@@ -404,14 +466,20 @@ fn post_json(
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| anyhow::anyhow!("truncated response"))?;
     let head = String::from_utf8_lossy(&buf[..pos]);
-    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let value = serde_json::from_slice(&buf[pos + 4..]).unwrap_or(serde_json::Value::Null);
     Ok((status, value))
 }
 
 fn status() -> Result<()> {
     let cfg = cli::read_config()?;
-    let auths = Store::open_default().and_then(|s| s.statuses()).unwrap_or_default();
+    let auths = Store::open_default()
+        .and_then(|s| s.statuses())
+        .unwrap_or_default();
     println!("config  {}", config::config_path().display());
     println!("listen  {}", cfg.listen_addr());
     println!("mcp     {}", cli::mcp_url(&cfg));
@@ -446,18 +514,29 @@ fn format_expiry(at: i64) -> String {
     let m = mp + if mp < 10 { 3 } else { -9 };
     let y = y + if m <= 2 { 1 } else { 0 };
     let sod = at.rem_euclid(86_400);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", sod / 3_600, (sod % 3_600) / 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        sod / 3_600,
+        (sod % 3_600) / 60
+    )
 }
 
 /// The sign-in page, with the token. Through `PUBLIC_URL` the page refuses
 /// a request without it; on this machine it is not needed but does no harm.
 fn sign_in_url(cfg: &config::Config) -> Result<String> {
     let origin = server::public_origin().unwrap_or_else(|| format!("http://{}", listen_of(cfg)));
-    Ok(format!("{origin}/?token={}", config::load_or_create_token()?))
+    Ok(format!(
+        "{origin}/?token={}",
+        config::load_or_create_token()?
+    ))
 }
 
 fn listen_of(cfg: &config::Config) -> String {
-    let host = if cfg.host == "0.0.0.0" { "127.0.0.1" } else { &cfg.host };
+    let host = if cfg.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        &cfg.host
+    };
     format!("{host}:{}", cfg.port)
 }
 
@@ -468,15 +547,27 @@ mod tests {
 
     #[test]
     fn loom_options_after_the_tool_name_belong_to_the_tool() {
-        let words: Vec<String> = ["--output", "json", "--json=@a.json", "gh", "issue", "--json", "{}", "--help"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let words: Vec<String> = [
+            "--output",
+            "json",
+            "--json=@a.json",
+            "gh",
+            "issue",
+            "--json",
+            "{}",
+            "--help",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let split = cli::split_call(&words).unwrap();
         assert_eq!(split.output.as_deref(), Some("json"));
         assert_eq!(split.json.as_deref(), Some("@a.json"));
         assert!(!split.help);
-        assert_eq!((split.server.as_str(), split.tool.as_str()), ("gh", "issue"));
+        assert_eq!(
+            (split.server.as_str(), split.tool.as_str()),
+            ("gh", "issue")
+        );
         assert_eq!(split.argv, ["--json", "{}", "--help"]);
     }
 

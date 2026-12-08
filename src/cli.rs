@@ -13,7 +13,11 @@ use clap::{Parser, Subcommand};
 use crate::config::{self, Config, ServerConfig, Transport};
 
 #[derive(Parser)]
-#[command(name = "loom", version, about = "MCP proxy daemon. One server in front of many, with live tool schemas.")]
+#[command(
+    name = "loom",
+    version,
+    about = "MCP proxy daemon. One server in front of many, with live tool schemas."
+)]
 pub struct Cli {
     /// State directory. Defaults to `$LOOM_HOME` or `~/.config/loom`.
     #[arg(long, global = true)]
@@ -63,7 +67,11 @@ pub enum Command {
         /// The words are read by `loom call` itself, not by clap: after the
         /// tool name, `--json`, `--output` and `--help` belong to the tool
         /// whenever its schema has a property of that name.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
         words: Vec<String>,
     },
     /// Ask a running daemon for its status, or read loom.json.
@@ -106,10 +114,16 @@ pub enum ServerCmd {
         headers: Vec<String>,
     },
     /// Remove a server.
-    Remove { name: String },
+    Remove {
+        name: String,
+    },
     /// Enable or disable a server without removing it.
-    Enable { name: String },
-    Disable { name: String },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
 }
 
 pub fn apply_home(home: &Option<PathBuf>) {
@@ -161,7 +175,9 @@ pub fn remove(cfg: &mut Config, name: &str) -> Result<()> {
 pub fn parse_env(pairs: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
     for pair in pairs {
-        let (k, v) = pair.split_once('=').ok_or_else(|| anyhow!("--env {pair}: expected KEY=VALUE"))?;
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--env {pair}: expected KEY=VALUE"))?;
         if k.is_empty() {
             anyhow::bail!("--env {pair}: empty key");
         }
@@ -192,7 +208,11 @@ pub fn transport_of(name: &str) -> Result<Transport> {
 
 /// The URL an agent uses. Local unless the saved host says otherwise.
 pub fn mcp_url(cfg: &Config) -> String {
-    let host = if cfg.host == "0.0.0.0" { "127.0.0.1" } else { &cfg.host };
+    let host = if cfg.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        &cfg.host
+    };
     format!("http://{host}:{}/mcp", cfg.port)
 }
 
@@ -201,7 +221,8 @@ pub fn mcp_entry(cfg: &Config, token: Option<&str>) -> String {
     if let Some(token) = token {
         entry["headers"] = serde_json::json!({"Authorization": format!("Bearer {token}")});
     }
-    serde_json::to_string_pretty(&serde_json::json!({"mcpServers": {"loom": entry}})).unwrap_or_default()
+    serde_json::to_string_pretty(&serde_json::json!({"mcpServers": {"loom": entry}}))
+        .unwrap_or_default()
 }
 
 /// `127.0.0.1`, `localhost` or `::1`. Anything else, `0.0.0.0` included,
@@ -209,7 +230,10 @@ pub fn mcp_entry(cfg: &Config, token: Option<&str>) -> String {
 pub fn is_loopback(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
-        || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 /// `loom call`'s words: loom's options, then server and tool, then the
@@ -225,7 +249,8 @@ pub struct CallWords {
 }
 
 pub fn split_call(words: &[String]) -> Result<CallWords> {
-    let usage = "usage: loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]";
+    let usage =
+        "usage: loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]";
     let mut out = CallWords::default();
     let mut rest = words.iter();
     let server = loop {
@@ -244,7 +269,10 @@ pub fn split_call(words: &[String]) -> Result<CallWords> {
             "--json" | "--output" => {
                 let value = match inline {
                     Some(v) => v,
-                    None => rest.next().cloned().ok_or_else(|| anyhow!("{name} needs a value"))?,
+                    None => rest
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| anyhow!("{name} needs a value"))?,
                 };
                 if name == "--json" {
                     out.json = Some(value);
@@ -274,5 +302,3 @@ pub fn touch_config() -> Result<()> {
     let cfg: Config = serde_json::from_str(&text).context("loom.json")?;
     config::save(&path, &cfg)
 }
-
-

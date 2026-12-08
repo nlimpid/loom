@@ -51,9 +51,15 @@ for line in sys.stdin:
         ),
     )
     .unwrap();
-    let count = || std::fs::read_to_string(&starts).map(|s| s.lines().count()).unwrap_or(0);
+    let count = || {
+        std::fs::read_to_string(&starts)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
     let has_limit = |tools: &[loom::ExposedTool]| {
-        tools[0].spec.input_schema.as_ref().unwrap()["properties"].get("limit").is_some()
+        tools[0].spec.input_schema.as_ref().unwrap()["properties"]
+            .get("limit")
+            .is_some()
     };
 
     let cfg = loom::test_config(&fake);
@@ -61,7 +67,10 @@ for line in sys.stdin:
     let listed = first.list_all().await;
     assert_eq!(listed.len(), 1);
     assert_eq!(count(), 1);
-    assert!(dir.join("schemas").join("docs.json").exists(), "the list is saved");
+    assert!(
+        dir.join("schemas").join("docs.json").exists(),
+        "the list is saved"
+    );
     first.shutdown().await;
 
     // The server changes while no daemon is running.
@@ -71,10 +80,16 @@ for line in sys.stdin:
     let mut bus = second.subscribe();
     let restored = second.list_all().await;
     assert_eq!(restored.len(), 1, "tools/list answers from the saved list");
-    assert!(!has_limit(&restored), "the saved list is the one from before");
+    assert!(
+        !has_limit(&restored),
+        "the saved list is the one from before"
+    );
     assert_eq!(count(), 1, "a list after a restart starts nothing");
 
-    let out = second.call("docs__search", json!({"q": "x"})).await.expect("call");
+    let out = second
+        .call("docs__search", json!({"q": "x"}))
+        .await
+        .expect("call");
     assert_eq!(out["content"][0]["text"], "ok");
     assert_eq!(count(), 2, "the call starts the server once");
 
@@ -83,14 +98,27 @@ for line in sys.stdin:
         .expect("notice in time")
         .expect("notice");
     assert_eq!(notice.server, "docs");
-    assert!(has_limit(&notice.tools), "the notice carries the schema the server lists now");
-    assert!(has_limit(&second.list_all().await), "the next list is the new one");
+    assert!(
+        has_limit(&notice.tools),
+        "the notice carries the schema the server lists now"
+    );
+    assert!(
+        has_limit(&second.list_all().await),
+        "the next list is the new one"
+    );
     second.shutdown().await;
 
     // The list before the change survives a restart too.
     let again = loom::Pool::start(&cfg, &dir).await;
-    let (previous, _) = again.previous("docs").await.expect("previous after a restart");
-    assert!(previous.tools[0].input_schema.as_ref().unwrap()["properties"].get("limit").is_none());
+    let (previous, _) = again
+        .previous("docs")
+        .await
+        .expect("previous after a restart");
+    assert!(
+        previous.tools[0].input_schema.as_ref().unwrap()["properties"]
+            .get("limit")
+            .is_none()
+    );
     assert_eq!(count(), 2, "reading it starts nothing");
     again.shutdown().await;
 
@@ -143,13 +171,18 @@ for line in sys.stdin:
     assert_eq!(pool.list_all().await.len(), 1);
     assert!(saved.exists());
 
-    pool.apply_config(&with(&|c| c.servers[0].enabled = false)).await;
+    pool.apply_config(&with(&|c| c.servers[0].enabled = false))
+        .await;
     assert!(saved.exists(), "a disabled server keeps its list");
     pool.apply_config(&cfg).await;
     assert!(saved.exists());
 
-    pool.apply_config(&with(&|c| c.servers[0].args.push("--other".into()))).await;
-    assert!(!saved.exists(), "a name that points at another command loses the old list");
+    pool.apply_config(&with(&|c| c.servers[0].args.push("--other".into())))
+        .await;
+    assert!(
+        !saved.exists(),
+        "a name that points at another command loses the old list"
+    );
     assert_eq!(pool.list_all().await.len(), 1);
     assert!(saved.exists());
 
@@ -165,8 +198,14 @@ for line in sys.stdin:
     let stray = dir.join("schemas").join("gone.json");
     std::fs::copy(&saved, &stray).unwrap();
     let pool = loom::Pool::start(&with(&|c| c.servers[0].enabled = false), &dir).await;
-    assert!(!stray.exists(), "a list for a server not in the config is swept on start");
-    assert!(saved.exists(), "a disabled server's list survives the sweep");
+    assert!(
+        !stray.exists(),
+        "a list for a server not in the config is swept on start"
+    );
+    assert!(
+        saved.exists(),
+        "a disabled server's list survives the sweep"
+    );
     pool.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

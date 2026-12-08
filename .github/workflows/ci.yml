@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -28,3 +30,52 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+
+  # The window. A tag builds the app and publishes the release the
+  # installer and the app's own updater both read.
+  macos:
+    name: macOS app
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Build the daemon the app starts
+        run: cargo build --locked --release && mkdir -p macos/bin && cp target/release/loom macos/bin/loom
+      - name: Install nsh
+        run: curl -fsSL https://nsh.dev/install.sh | sh
+      - name: Type check
+        working-directory: macos
+        run: "$HOME/.local/bin/nsh check ."
+      - name: Package
+        working-directory: macos
+        run: "$HOME/.local/bin/nsh package --target macos"
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: loom-macos
+          path: |
+            macos/.nsh/out/loom.app
+            macos/.nsh/out/loom-*.tar.gz
+          if-no-files-found: error
+      - name: Write the update manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: macos
+        run: |
+          "$HOME/.local/bin/nsh" update-manifest .nsh/out/loom-*.tar.gz \
+            --notes ../CHANGES.md \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}" \
+            -o .nsh/out
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            macos/.nsh/out/loom-*.tar.gz \
+            macos/.nsh/out/latest.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file CHANGES.md

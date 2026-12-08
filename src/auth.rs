@@ -363,10 +363,7 @@ pub struct Refreshed {
 /// must save `refresh_token` from the result and not reuse the one it
 /// posted. A refusal is the caller's to record: this does not touch the
 /// database, so two callers cannot both decide the grant is dead.
-pub async fn refresh(
-    http: &reqwest::Client,
-    grant: &RefreshGrant,
-) -> Result<Refreshed> {
+pub async fn refresh(http: &reqwest::Client, grant: &RefreshGrant) -> Result<Refreshed> {
     let body = [
         ("grant_type", "refresh_token"),
         ("refresh_token", grant.refresh_token.as_str()),

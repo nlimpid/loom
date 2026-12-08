@@ -32,6 +32,19 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
 const PAGE_COOKIE: &str = "loom_token";
 
+/// What a browser on this machine may send to `/api`. The window runs
+/// here; a page from anywhere else is refused by the bind address, and
+/// the token is still required.
+const API_CORS: &[(&str, &str)] = &[
+    ("access-control-allow-origin", "*"),
+    ("access-control-allow-methods", "GET, POST, DELETE, OPTIONS"),
+    (
+        "access-control-allow-headers",
+        "content-type, authorization",
+    ),
+    ("connection", "close"),
+];
+
 struct Session {
     /// Outbound notifications (schema changes) for this session.
     tx: mpsc::Sender<Value>,
@@ -207,32 +220,11 @@ impl Front {
         body: &[u8],
     ) -> anyhow::Result<()> {
         let path = request_target.split('?').next().unwrap_or("/");
-        if path == "/api/call" {
-            // Always the token, loopback or not: a page in a browser can
-            // reach 127.0.0.1, and this route runs tools.
-            let sent = headers
-                .get("authorization")
-                .and_then(|a| a.strip_prefix("Bearer "))
-                .map(str::trim);
-            let (status, payload) = if method != "POST" {
-                (405, json!({"error": "POST /api/call"}))
-            } else if !matches!((sent, self.token.as_deref()), (Some(sent), Some(token)) if same_secret(sent.as_bytes(), token.as_bytes()))
-            {
-                (
-                    401,
-                    json!({"error": format!("missing or wrong token; the daemon's token is in {}", config::token_path().display())}),
-                )
-            } else {
-                control::call(&self.pool, body).await
-            };
-            let body = serde_json::to_vec(&payload)?;
-            return write_response(
-                writer,
-                status,
-                &[("content-type", "application/json")],
-                &body,
-            )
-            .await;
+        // Every `/api` route takes the daemon token, the same way `/api/call`
+        // does. A page in a browser can reach 127.0.0.1, and these routes
+        // read and write the servers.
+        if path.starts_with("/api/") {
+            return self.api(writer, method, path, headers, body).await;
         }
         if path == "/mcp" || path == "/mcp/" {
             let public = public_origin();
@@ -315,6 +307,41 @@ impl Front {
             }
             _ => write_response(writer, 405, &[("allow", "GET, POST, DELETE")], b"").await,
         }
+    }
+
+    /// Every `/api` route. The token is checked once, the same way
+    /// `/api/call` was, and then the path decides. A route the window does
+    /// not call is a 404, not an open one.
+    async fn api(
+        &self,
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        method: &str,
+        path: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> anyhow::Result<()> {
+        if method == "OPTIONS" {
+            return write_response(writer, 204, API_CORS, b"").await;
+        }
+        let sent = headers
+            .get("authorization")
+            .and_then(|a| a.strip_prefix("Bearer "))
+            .map(str::trim);
+        if !matches!((sent, self.token.as_deref()), (Some(sent), Some(token)) if same_secret(sent.as_bytes(), token.as_bytes()))
+        {
+            let payload = json!({"error": format!("missing or wrong token; the daemon's token is in {}", config::token_path().display())});
+            return write_json_api(writer, 401, &payload).await;
+        }
+        let (status, payload) = if path == "/api/call" {
+            if method != "POST" {
+                (405, json!({"error": "POST /api/call"}))
+            } else {
+                control::call(&self.pool, body).await
+            }
+        } else {
+            control::window(&self.pool, method, path, body).await
+        };
+        write_json_api(writer, status, &payload).await
     }
 
     /// Hold the response open as `text/event-stream` and write each schema
@@ -838,6 +865,17 @@ async fn write_json(
     writer.write_all(&body).await?;
     writer.flush().await?;
     Ok(())
+}
+
+async fn write_json_api(
+    writer: &mut tokio::net::tcp::WriteHalf<'_>,
+    status: u16,
+    payload: &Value,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_vec(payload)?;
+    let mut extra = vec![("content-type", "application/json")];
+    extra.extend_from_slice(API_CORS);
+    write_response(writer, status, &extra, &body).await
 }
 
 async fn write_response(

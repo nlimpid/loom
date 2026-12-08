@@ -27,7 +27,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::commands::{self, Bound, FlagError, Match};
-use crate::pool::{ExposedTool, Pool};
+use crate::config::{self, Config, ServerConfig};
+use crate::pool::{self, ExposedTool, Pool};
 
 #[derive(Debug, Deserialize)]
 struct CallBody {
@@ -133,6 +134,200 @@ fn find<'a>(
             ))
         }
     }
+}
+
+/// The window's routes. The token was already checked. A path this does
+/// not know is a 404.
+///
+/// ```text
+/// GET    /api/status                    the daemon, where it listens, the servers
+/// GET    /api/servers                   the configured servers, secrets removed
+/// POST   /api/servers                   add or replace one server
+/// POST   /api/servers/<name>/enabled    {"enabled": true|false}
+/// DELETE /api/servers/<name>
+/// GET    /api/tools                     the tools the proxy is serving now
+/// ```
+pub async fn window(pool: &Pool, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
+    let path = path.trim_end_matches('/');
+    match (method, path) {
+        ("GET", "/api/status") => status(pool).await,
+        ("GET", "/api/servers") => servers(pool),
+        ("POST", "/api/servers") => add_server(pool, body).await,
+        ("GET", "/api/tools") => tools(pool).await,
+        ("DELETE", path) => match path.strip_prefix("/api/servers/") {
+            Some(name) if !name.is_empty() && !name.contains('/') => {
+                remove_server(pool, name).await
+            }
+            _ => (404, json!({"error": "not found"})),
+        },
+        ("POST", path) => match path
+            .strip_prefix("/api/servers/")
+            .and_then(|rest| rest.rsplit_once('/'))
+        {
+            Some((name, "enabled")) if !name.is_empty() && !name.contains('/') => {
+                set_enabled(pool, name, body).await
+            }
+            _ => (404, json!({"error": "not found"})),
+        },
+        _ => (404, json!({"error": "not found"})),
+    }
+}
+
+async fn status(pool: &Pool) -> (u16, Value) {
+    let cfg = read_or_default(pool);
+    let abouts = pool.server_abouts().await;
+    (
+        200,
+        json!({
+            "running": true,
+            "listen": cfg.listen_addr(),
+            "mcp": mcp_url(&cfg),
+            "config": pool.config_path().display().to_string(),
+            "servers": cfg.servers.len(),
+            "enabled": abouts.len(),
+        }),
+    )
+}
+
+fn servers(pool: &Pool) -> (u16, Value) {
+    let cfg = read_or_default(pool);
+    let listed: Vec<Value> = cfg.servers.iter().map(public_server).collect();
+    (200, json!({"servers": listed}))
+}
+
+async fn add_server(pool: &Pool, body: &[u8]) -> (u16, Value) {
+    let server: ServerConfig = match serde_json::from_slice(body) {
+        Ok(s) => s,
+        Err(e) => return (400, json!({"error": format!("invalid server: {e}")})),
+    };
+    if server.name.is_empty() {
+        return (400, json!({"error": "a server needs a name"}));
+    }
+    if let Err(e) = server.validate() {
+        return (400, json!({"error": e.to_string()}));
+    }
+    let mut cfg = read_or_default(pool);
+    if let Some(existing) = cfg.servers.iter_mut().find(|s| s.name == server.name) {
+        *existing = server;
+    } else {
+        cfg.servers.push(server);
+    }
+    write_and_apply(pool, &cfg).await
+}
+
+async fn remove_server(pool: &Pool, name: &str) -> (u16, Value) {
+    let name = match decode_name(name) {
+        Some(n) => n,
+        None => return (400, json!({"error": "bad server name"})),
+    };
+    let mut cfg = read_or_default(pool);
+    let before = cfg.servers.len();
+    cfg.servers.retain(|s| s.name != name);
+    if cfg.servers.len() == before {
+        return (404, json!({"error": format!("no server {name}")}));
+    }
+    write_and_apply(pool, &cfg).await
+}
+
+#[derive(Deserialize)]
+struct EnabledBody {
+    enabled: bool,
+}
+
+async fn set_enabled(pool: &Pool, name: &str, body: &[u8]) -> (u16, Value) {
+    let name = match decode_name(name) {
+        Some(n) => n,
+        None => return (400, json!({"error": "bad server name"})),
+    };
+    let body: EnabledBody = match serde_json::from_slice(body) {
+        Ok(b) => b,
+        Err(e) => return (400, json!({"error": format!("invalid body: {e}")})),
+    };
+    let mut cfg = read_or_default(pool);
+    let Some(server) = cfg.servers.iter_mut().find(|s| s.name == name) else {
+        return (404, json!({"error": format!("no server {name}")}));
+    };
+    server.enabled = body.enabled;
+    write_and_apply(pool, &cfg).await
+}
+
+async fn tools(pool: &Pool) -> (u16, Value) {
+    let listed = pool.list_all().await;
+    let tools: Vec<Value> = listed.iter().map(pool::tool_to_json).collect();
+    (200, json!({"tools": tools}))
+}
+
+async fn write_and_apply(pool: &Pool, cfg: &Config) -> (u16, Value) {
+    if let Err(e) = config::save(pool.config_path(), cfg) {
+        return (500, json!({"error": e.to_string()}));
+    }
+    pool.apply_config(cfg).await;
+    servers(pool)
+}
+
+fn read_or_default(pool: &Pool) -> Config {
+    config::load(pool.config_path()).unwrap_or_default()
+}
+
+fn mcp_url(cfg: &Config) -> String {
+    let host = if cfg.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        cfg.host.as_str()
+    };
+    format!("http://{host}:{}/mcp", cfg.port)
+}
+
+/// What the window may show. Header values can be tokens, so they stay off
+/// the wire; the app sends them back only when the user types a new one.
+fn public_server(server: &ServerConfig) -> Value {
+    json!({
+        "name": server.name,
+        "enabled": server.enabled,
+        "transport": transport_name(server),
+        "command": server.command,
+        "args": server.args,
+        "cwd": server.cwd,
+        "url": server.url,
+        "about": server.about,
+        "hasHeaders": !server.headers.is_empty(),
+        "envKeys": server.env.keys().collect::<Vec<_>>(),
+    })
+}
+
+fn transport_name(server: &ServerConfig) -> &'static str {
+    match server.resolved_transport() {
+        config::Transport::Stdio => "stdio",
+        config::Transport::Http => "http",
+        config::Transport::Sse => "sse",
+    }
+}
+
+fn decode_name(name: &str) -> Option<String> {
+    let decoded = percent_decode(name);
+    if decoded.is_empty() || decoded.contains('/') || decoded.contains('\\') {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn flag_refusal(e: &FlagError) -> (u16, Value) {

@@ -148,6 +148,12 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// `loom.json` for this pool. The daemon's is the user's; a test's is
+    /// the directory it passed to [`Pool::start`].
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+
     /// `state_dir` holds `loom.json`, `loom.db` and `schemas/`. The daemon
     /// passes `config::state_dir()`; a test passes its own directory, so it
     /// never writes into the user's and never shares one with another test.
@@ -452,9 +458,7 @@ impl Pool {
     /// the token is not due, or this server has nothing to refresh with.
     async fn fresh_bearer(&self, name: &str) -> Result<Option<String>> {
         let grant = match Store::open(&self.store_path).and_then(|s| s.refresh_grant(name)) {
-            Ok(Some(grant)) if auth::due(grant.expires_at, store::unix_now()) => {
-                grant
-            }
+            Ok(Some(grant)) if auth::due(grant.expires_at, store::unix_now()) => grant,
             _ => return Ok(None),
         };
         self.refresh_grant(name, &grant).await.map(Some)
@@ -474,11 +478,7 @@ impl Pool {
         Ok(bearer)
     }
 
-    async fn refresh_grant(
-        &self,
-        name: &str,
-        grant: &RefreshGrant,
-    ) -> Result<String> {
+    async fn refresh_grant(&self, name: &str, grant: &RefreshGrant) -> Result<String> {
         let lock = {
             let mut locks = self.refresh_locks.lock().await;
             locks

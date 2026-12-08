@@ -203,6 +203,13 @@ impl Pool {
         for server in cfg.enabled() {
             if let Some(mut slot) = old.remove(&server.name) {
                 if same_backend(&slot.cfg, server) {
+                    // A new bearer or env has to go out on a new connection.
+                    // The list is the same server's list, so it stays.
+                    if slot.cfg.headers != server.headers || slot.cfg.env != server.env {
+                        if let Some(conn) = slot.conn.take() {
+                            stopped.push(conn);
+                        }
+                    }
                     slot.cfg = server.clone();
                     next.insert(server.name.clone(), slot);
                     continue;
@@ -925,13 +932,15 @@ fn fresh_slot(cfg: ServerConfig) -> Slot {
     }
 }
 
+/// The same server, not the same login. A token refresh rewrites the
+/// bearer and the env it rode in on, and `saved::backend_of` already
+/// leaves both out of a backend's identity. Comparing them here made
+/// `apply_config` treat the refresh as a new server and delete the list.
 fn same_backend(a: &ServerConfig, b: &ServerConfig) -> bool {
     a.command == b.command
         && a.args == b.args
-        && a.env == b.env
         && a.cwd == b.cwd
         && a.url == b.url
-        && a.headers == b.headers
         && a.resolved_transport() == b.resolved_transport()
 }
 

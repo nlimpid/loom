@@ -866,11 +866,23 @@ impl Pool {
         let names = self.server_names().await;
         {
             let slots = self.slots.read().await;
+            let mut exposed = Vec::new();
+            let mut uncached = false;
             for name in &names {
                 let Some(slot) = slots.get(name) else { continue };
-                let Some(listed) = &slot.listed else { continue };
-                if let Some(t) = listed.tools.tools.iter().find(|t| names::router_name(name, &t.name) == router_name) {
-                    return Some((name.clone(), t.name.clone()));
+                let Some(listed) = &slot.listed else {
+                    uncached = true;
+                    continue;
+                };
+                exposed.extend(expose(name, &listed.tools));
+            }
+            // The suffix is added across every server's tools, the same way
+            // `list_all` names them. A server with nothing cached yet can
+            // hold the tool, so the name is only trusted once every server
+            // has listed.
+            if !uncached {
+                if let Some(found) = tool_named(&exposed, router_name) {
+                    return Some(found);
                 }
             }
         }
@@ -883,8 +895,8 @@ impl Pool {
         }
         for name in names {
             if let Ok(listed) = self.tools_of(&name, Need::List).await {
-                if let Some(t) = listed.tools.iter().find(|t| names::router_name(&name, &t.name) == router_name) {
-                    return Some((name, t.name.clone()));
+                if let Some((server, tool)) = tool_named(&expose(&name, &listed), router_name) {
+                    return Some((server, tool));
                 }
             }
         }
@@ -994,6 +1006,15 @@ fn expose(server: &str, listed: &ListedTools) -> Vec<ExposedTool> {
             spec: t.clone(),
         })
         .collect()
+}
+
+/// The backend tool name behind `router_name`, after the same suffix
+/// `disambiguate` adds. Matching the unsuffixed name sends `a-b_2` to a
+/// backend whose tool is `a-b`.
+fn tool_named(tools: &[ExposedTool], router_name: &str) -> Option<(String, String)> {
+    let mut tools = tools.to_vec();
+    disambiguate(&mut tools);
+    tools.into_iter().find(|t| t.router_name == router_name).map(|t| (t.server, t.tool))
 }
 
 fn disambiguate(tools: &mut [ExposedTool]) {

@@ -54,12 +54,15 @@ jobs:
         run: cargo build --locked --release && mkdir -p macos/bin && cp target/release/loom macos/bin/loom
       - name: Install nsh
         run: curl -fsSL https://nsh.dev/install.sh | sh
+      # The daemon is pinned to 1.88 by rust-toolchain.toml, and that pin
+      # covers the whole checkout. nsh-core needs a newer rustc, so the
+      # window is built with stable and the daemon keeps its pin.
       - name: Type check
         working-directory: macos
-        run: "$HOME/.local/bin/nsh check ."
+        run: RUSTUP_TOOLCHAIN=stable "$HOME/.local/bin/nsh check ."
       - name: Package
         working-directory: macos
-        run: "$HOME/.local/bin/nsh package --target macos"
+        run: RUSTUP_TOOLCHAIN=stable "$HOME/.local/bin/nsh package --target macos"
       - name: Upload the app
         uses: actions/upload-artifact@v4
         with:

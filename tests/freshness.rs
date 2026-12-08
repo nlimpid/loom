@@ -5,7 +5,7 @@
 //! logs each start and each request, which is how a test counts dials and
 //! re-lists.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::json;
@@ -120,10 +120,28 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn alive(pid: &str) -> bool {
-    Path::new("/proc").join(pid).exists()
-        && !std::fs::read_to_string(Path::new("/proc").join(pid).join("stat"))
-            .unwrap_or_default()
-            .contains(") Z ")
+    // Signal 0 asks whether the process exists. `/proc/<pid>` is Linux
+    // only, so a test that read it failed on macOS every run. An exited
+    // child stays visible until it is reaped, so reap first and ask again:
+    // a zombie is not a running server.
+    let Ok(pid) = pid.parse::<i32>() else { return false };
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        }
+        const WNOHANG: i32 = 1;
+        unsafe {
+            waitpid(pid, std::ptr::null_mut(), WNOHANG);
+            kill(pid, 0) == 0
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 #[tokio::test]

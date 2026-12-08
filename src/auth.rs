@@ -20,7 +20,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::{self, Config};
-use crate::store::Store;
+use crate::store::{RefreshGrant, Store};
 
 const CLIENT_NAME: &str = "loom";
 
@@ -365,7 +365,7 @@ pub struct Refreshed {
 /// database, so two callers cannot both decide the grant is dead.
 pub async fn refresh(
     http: &reqwest::Client,
-    grant: &crate::store::RefreshGrant,
+    grant: &RefreshGrant,
 ) -> Result<Refreshed> {
     let body = [
         ("grant_type", "refresh_token"),
@@ -423,8 +423,8 @@ pub fn bearer_of(cfg: &Config, name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn grant(endpoint: &str) -> crate::store::RefreshGrant {
-        crate::store::RefreshGrant {
+    fn grant(endpoint: &str) -> RefreshGrant {
+        RefreshGrant {
             client_id: "client-1".into(),
             refresh_token: "refresh-1".into(),
             token_endpoint: endpoint.into(),

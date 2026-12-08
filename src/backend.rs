@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::task::JoinSet;
 
 use crate::config::{ServerConfig, Transport};
-use crate::protocol::{Message, Tool, ToolList};
+use crate::protocol::{self, Message, RpcError, Tool, ToolList};
 
 const MAX_TOOL_PAGES: usize = 32;
 
@@ -67,7 +67,7 @@ pub fn fingerprint_of(tools: &[Tool]) -> String {
     use sha2::{Digest, Sha256};
     let mut keys: Vec<String> = tools.iter().map(Tool::key).collect();
     keys.sort();
-    crate::protocol::hex(&Sha256::digest(keys.join("\n").as_bytes()))
+    protocol::hex(&Sha256::digest(keys.join("\n").as_bytes()))
 }
 
 enum Pending {
@@ -218,7 +218,7 @@ impl Connection {
             .request(
                 "initialize",
                 Some(json!({
-                    "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+                    "protocolVersion": protocol::PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": true}},
                     "clientInfo": {"name": "loom", "version": env!("CARGO_PKG_VERSION")}
                 })),
@@ -455,9 +455,9 @@ async fn handle_incoming(
     // A request from the server. Answer ping; refuse the rest, as magpie's hub does.
     if let Some(id) = msg.id.clone() {
         let reply = if method == "ping" {
-            crate::protocol::ok(id, json!({}))
+            protocol::ok(id, json!({}))
         } else {
-            crate::protocol::err(id, crate::protocol::RpcError::method_not_found(method))
+            protocol::err(id, RpcError::method_not_found(method))
         };
         if let Ok(bytes) = serde_json::to_vec(&reply) {
             let _ = inner.send.send(bytes).await;

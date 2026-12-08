@@ -26,12 +26,14 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tokio::task::JoinSet;
 
+use crate::auth;
 use crate::backend::{next_generation, Connection, ListedTools, SchemaEvent};
 use crate::config::{self, Config, ServerConfig};
 use crate::names::{self, SEP};
-use crate::protocol::{RpcError, Tool};
+use crate::protocol::{self, RpcError, Tool};
 use crate::saved;
-use crate::store::Store;
+use crate::schema_diff;
+use crate::store::{self, RefreshGrant, Store};
 
 /// Notices a slow client can miss before it has to list again. Missing one
 /// is safe: the next `tools/list` is current, and `tools/call` does not
@@ -450,7 +452,7 @@ impl Pool {
     /// the token is not due, or this server has nothing to refresh with.
     async fn fresh_bearer(&self, name: &str) -> Result<Option<String>> {
         let grant = match Store::open(&self.store_path).and_then(|s| s.refresh_grant(name)) {
-            Ok(Some(grant)) if crate::auth::due(grant.expires_at, crate::store::unix_now()) => {
+            Ok(Some(grant)) if auth::due(grant.expires_at, store::unix_now()) => {
                 grant
             }
             _ => return Ok(None),
@@ -475,7 +477,7 @@ impl Pool {
     async fn refresh_grant(
         &self,
         name: &str,
-        grant: &crate::store::RefreshGrant,
+        grant: &RefreshGrant,
     ) -> Result<String> {
         let lock = {
             let mut locks = self.refresh_locks.lock().await;
@@ -502,7 +504,7 @@ impl Pool {
             .timeout(Duration::from_secs(20))
             .build()
             .context("refresh client")?;
-        match crate::auth::refresh(&http, &current).await {
+        match auth::refresh(&http, &current).await {
             Ok(fresh) => {
                 let store = Store::open(&self.store_path)?;
                 let tools = store.status(name)?.and_then(|s| s.tools).unwrap_or(0);
@@ -849,7 +851,7 @@ impl Pool {
             annotations: None,
             meta: None,
         };
-        let mut note = json!(crate::schema_diff::diff(
+        let mut note = json!(schema_diff::diff(
             before.unwrap_or(&none),
             after.unwrap_or(&none)
         ));
@@ -1050,7 +1052,7 @@ fn rejected(outcome: &Result<Value>) -> bool {
 fn with_schema_note(outcome: Result<Value>, note: Value) -> Value {
     let mut result = match outcome {
         Ok(result) => result,
-        Err(e) => crate::protocol::tool_result_text(&e.to_string(), true),
+        Err(e) => protocol::tool_result_text(&e.to_string(), true),
     };
     if let Some(obj) = result.as_object_mut() {
         let meta = obj.entry("_meta").or_insert_with(|| json!({}));
@@ -1132,8 +1134,7 @@ pub fn sep() -> &'static str {
 
 /// A config that points one stdio server at `program`. Test-only so an
 /// integration test can drive the pool without writing `loom.json`.
-pub fn test_config(program: &std::path::Path) -> crate::config::Config {
-    use crate::config::{Config, ServerConfig};
+pub fn test_config(program: &std::path::Path) -> Config {
     let mut server = ServerConfig::blank();
     server.name = "docs".into();
     server.command = Some("python3".into());

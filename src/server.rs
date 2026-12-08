@@ -21,10 +21,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::auth::LoginFlow;
+use crate::config;
+use crate::control;
 use crate::login_page;
 use crate::pool::{self, Pool, SchemaNotice};
 use crate::protocol::{self, Message, RpcError};
-use crate::store::Store;
+use crate::store::{self, Store};
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -76,7 +78,7 @@ impl Front {
     }
 
     fn build(pool: Arc<Pool>, token: Option<String>, lan: bool) -> Arc<Self> {
-        let store_path = crate::store::db_path();
+        let store_path = store::db_path();
         let login = LoginFlow::new().ok();
         let front = Arc::new(Self {
             pool,
@@ -218,10 +220,10 @@ impl Front {
             {
                 (
                     401,
-                    json!({"error": format!("missing or wrong token; the daemon's token is in {}", crate::config::token_path().display())}),
+                    json!({"error": format!("missing or wrong token; the daemon's token is in {}", config::token_path().display())}),
                 )
             } else {
-                crate::control::call(&self.pool, body).await
+                control::call(&self.pool, body).await
             };
             let body = serde_json::to_vec(&payload)?;
             return write_response(
@@ -725,7 +727,7 @@ pub fn public_origin() -> Option<String> {
 /// The host a browser uses to come back. The daemon may be bound to
 /// `0.0.0.0`, which a redirect cannot target, so that becomes loopback.
 fn listen_host() -> String {
-    let cfg = crate::config::load(&crate::config::config_path()).unwrap_or_default();
+    let cfg = config::load(&config::config_path()).unwrap_or_default();
     let host = if cfg.host == "0.0.0.0" {
         "127.0.0.1"
     } else {

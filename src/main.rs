@@ -521,14 +521,19 @@ fn format_expiry(at: i64) -> String {
     )
 }
 
-/// The sign-in page, with the token. Through `PUBLIC_URL` the page refuses
-/// a request without it; on this machine it is not needed but does no harm.
+/// The sign-in page. Through `PUBLIC_URL` the page refuses a request
+/// without the token, so the URL carries it. On this machine the page
+/// checks the peer instead, and the token stays out of the terminal,
+/// where a scrollback or a shared session would keep it.
 fn sign_in_url(cfg: &config::Config) -> Result<String> {
-    let origin = server::public_origin().unwrap_or_else(|| format!("http://{}", listen_of(cfg)));
-    Ok(format!(
-        "{origin}/?token={}",
-        config::load_or_create_token()?
-    ))
+    let origin = server::public_origin();
+    let host = origin
+        .clone()
+        .unwrap_or_else(|| format!("http://{}", listen_of(cfg)));
+    match origin {
+        Some(_) => Ok(format!("{host}/?token={}", config::load_or_create_token()?)),
+        None => Ok(format!("{host}/")),
+    }
 }
 
 fn listen_of(cfg: &config::Config) -> String {

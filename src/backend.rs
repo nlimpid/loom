@@ -78,7 +78,8 @@ struct ConnInner {
     send: mpsc::Sender<Vec<u8>>,
     /// HTTP only: the queue `send` writes, so a timed-out request can be
     /// taken out before its POST starts. `None` for stdio and SSE, whose
-    /// bytes are written as they arrive and cannot be unsent.
+    /// bytes are written as they arrive and cannot be unsent. Also how a
+    /// 404 forgets the session id the standing GET would otherwise resend.
     http: Option<HttpQueue>,
     pending: Mutex<HashMap<String, Pending>>,
     child: Mutex<Option<Child>>,
@@ -189,10 +190,19 @@ impl Connection {
             }
         };
         // The worker reports its own failure, a 401 included, through the
-        // same channel. That is the error the caller should see: wrapping
-        // it as a closed connection would hide the status the refresh
-        // decision is made on.
-        let reply = reply.map_err(|e| anyhow!(e.to_string()))?;
+        // same channel. Kept as it arrived: the pool reads the status off
+        // the `HttpRefusal`, and rebuilding it from the text would drop that.
+        if reply.as_ref().is_err_and(|e| {
+            e.downcast_ref::<HttpRefusal>()
+                .is_some_and(|r| r.status == 404)
+        }) {
+            // The server forgot the session. Close the connection so the
+            // pool dials again, and forget the id so a standing GET that is
+            // still winding down cannot hand it to the next one.
+            self.shutdown().await;
+            self.forget_session().await;
+        }
+        let reply = reply?;
         // The backend's own error, kept as an `RpcError` so the pool can
         // read its code. The text is the same as before: server, method,
         // message, code.
@@ -266,7 +276,16 @@ impl Connection {
         .await
     }
 
+    /// Forget the session id the server handed out. The next request on
+    /// this connection starts a new one. Used when the server answered 404.
+    pub async fn forget_session(&self) {
+        if let Some(http) = &self.inner.http {
+            http.forget_session().await;
+        }
+    }
+
     pub async fn shutdown(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.stop.send_replace(true);
         if let Some(mut child) = self.inner.child.lock().await.take() {
             let _ = child.kill().await;
@@ -472,6 +491,59 @@ async fn fail_pending(inner: &ConnInner, err: anyhow::Error) {
     }
 }
 
+/// The session id the server handed out, with a generation. A response
+/// that arrived before `clear` cannot write its id back: its generation
+/// no longer matches. That is what stops the standing GET, which reopens
+/// on its own, from restoring an id a 404 just forgot.
+struct SessionId {
+    inner: Mutex<(u64, Option<String>)>,
+    ready: Notify,
+}
+
+impl SessionId {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new((0, None)),
+            ready: Notify::new(),
+        }
+    }
+
+    async fn get(&self) -> Option<String> {
+        self.inner.lock().await.1.clone()
+    }
+
+    async fn set(&self, generation: u64, id: String) {
+        let mut guard = self.inner.lock().await;
+        if guard.0 == generation {
+            guard.1 = Some(id);
+            drop(guard);
+            self.ready.notify_waiters();
+        }
+    }
+
+    async fn generation(&self) -> u64 {
+        self.inner.lock().await.0
+    }
+
+    async fn clear(&self) {
+        let mut guard = self.inner.lock().await;
+        guard.0 += 1;
+        guard.1 = None;
+    }
+
+    /// Resolves once a session id has been stored. The standing GET waits
+    /// for this, so it does not open before `initialize` and learn an id
+    /// from a server that answers the GET with the previous session.
+    async fn established(&self) {
+        loop {
+            if self.inner.lock().await.1.is_some() {
+                return;
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
 /// One client per connection, so its POSTs reuse a kept-alive connection
 /// and, for `https://`, a TLS session already negotiated. No overall
 /// timeout: the standing GET is meant to stay open. A single POST is
@@ -498,8 +570,14 @@ async fn dial_http(
     generation: u64,
 ) -> Result<Connection> {
     let url = cfg.url.clone().context("http server has no url")?;
+    // A client per connection. The shared pool would hand the next dial
+    // the TCP connection the previous one was still using, and the server
+    // would keep the session it had already expired.
     let client = http_client()?;
-    let session = Arc::new(Mutex::new(None::<String>));
+    // The POST worker and the standing GET of this connection share one
+    // session id. A later connection gets its own, so a GET that is still
+    // winding down on the old one cannot hand its id to the new one.
+    let session = Arc::new(SessionId::new());
     let conn = post_worker(
         cfg,
         &url,
@@ -527,12 +605,12 @@ fn post_worker(
     cfg: &ServerConfig,
     endpoint: &str,
     client: reqwest::Client,
-    session: Arc<Mutex<Option<String>>>,
+    session: Arc<SessionId>,
     changed: mpsc::Sender<SchemaEvent>,
     generation: u64,
 ) -> Connection {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-    let queued = HttpQueue::new(rx);
+    let queued = HttpQueue::new(rx, session.clone());
     let mut inner = ConnInner::new(tx, None);
     // The same queue the worker reads, so a timeout can pull its message
     // out before the POST starts.
@@ -594,6 +672,7 @@ enum HttpReply {
 #[derive(Clone)]
 struct HttpQueue {
     inner: Arc<Mutex<HttpQueueInner>>,
+    session: Arc<SessionId>,
 }
 
 struct HttpQueueInner {
@@ -603,14 +682,19 @@ struct HttpQueueInner {
 }
 
 impl HttpQueue {
-    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+    fn new(rx: mpsc::Receiver<Vec<u8>>, session: Arc<SessionId>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HttpQueueInner {
                 rx,
                 held: VecDeque::new(),
                 closed: false,
             })),
+            session,
         }
+    }
+
+    async fn forget_session(&self) {
+        self.session.clear().await;
     }
 
     /// The next message whose caller is still waiting. `None` once the
@@ -661,7 +745,7 @@ async fn post_one(
     client: &reqwest::Client,
     endpoint: &str,
     headers: &std::collections::BTreeMap<String, String>,
-    session: &Mutex<Option<String>>,
+    session: &SessionId,
     bytes: &[u8],
     name: &str,
     inner: &ConnInner,
@@ -705,7 +789,7 @@ async fn http_post(
     client: &reqwest::Client,
     url: &str,
     headers: &std::collections::BTreeMap<String, String>,
-    session: &Mutex<Option<String>>,
+    session: &SessionId,
     body: &[u8],
 ) -> Result<HttpReply> {
     let mut req = client
@@ -714,8 +798,23 @@ async fn http_post(
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .body(body.to_vec());
-    if let Some(sid) = session.lock().await.clone() {
-        req = req.header("mcp-session-id", sid);
+    // Read before the request leaves. A 404 that clears the session while
+    // this POST is in flight must not have its id written back by the
+    // response, so the generation is the one from before the send.
+    let generation = session.generation().await;
+    // `initialize` starts a session, so it never carries the previous one.
+    // A standing GET that learned the old id would otherwise put it on the
+    // first request of a connection that dialed to replace it.
+    let initializing = serde_json::from_slice::<Message>(body)
+        .ok()
+        .and_then(|m| m.method)
+        .as_deref()
+        == Some("initialize");
+    let sid_now = session.get().await;
+    if !initializing {
+        if let Some(sid) = sid_now {
+            req = req.header("mcp-session-id", sid);
+        }
     }
     for (k, v) in headers {
         req = req.header(k, v);
@@ -724,7 +823,7 @@ async fn http_post(
     let status = resp.status().as_u16();
     let resp_headers = header_map(&resp);
     let resp_body = resp.bytes().await.context("reading http body")?;
-    finish_http(status, resp_headers, &resp_body, session).await
+    finish_http(status, resp_headers, &resp_body, session, generation).await
 }
 
 fn header_map(resp: &reqwest::Response) -> HashMap<String, String> {
@@ -743,13 +842,14 @@ async fn finish_http(
     status: u16,
     resp_headers: HashMap<String, String>,
     resp_body: &[u8],
-    session: &Mutex<Option<String>>,
+    session: &SessionId,
+    generation: u64,
 ) -> Result<HttpReply> {
     if !(200..300).contains(&status) {
         return Err(refused(status, &resp_headers, resp_body));
     }
     if let Some(sid) = resp_headers.get("mcp-session-id") {
-        *session.lock().await = Some(sid.clone());
+        session.set(generation, sid.clone()).await;
     }
     let ctype = resp_headers
         .get("content-type")
@@ -766,18 +866,38 @@ async fn finish_http(
     }
 }
 
-/// The error for a non-2xx. The refresh decision reads `HTTP 401` and the
-/// challenge in parentheses, so the shape is the same for POST and GET.
+/// A backend refused the HTTP request. `status` is what the pool matches
+/// on: a 401 refreshes, a 404 drops the connection. The text stays what
+/// callers already see.
+#[derive(Debug)]
+pub struct HttpRefusal {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for HttpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpRefusal {}
+
+/// The error for a non-2xx. The refresh decision reads the status, and the
+/// text keeps the challenge in parentheses so a log says which header the
+/// server wanted.
 fn refused(status: u16, resp_headers: &HashMap<String, String>, resp_body: &[u8]) -> anyhow::Error {
     let text = String::from_utf8_lossy(resp_body);
     let challenge = resp_headers
         .get("www-authenticate")
         .map(String::as_str)
         .unwrap_or("");
-    if challenge.is_empty() {
-        return anyhow!("HTTP {status}: {text}");
-    }
-    anyhow!("HTTP {status}: {text} ({challenge})")
+    let message = if challenge.is_empty() {
+        format!("HTTP {status}: {text}")
+    } else {
+        format!("HTTP {status}: {text} ({challenge})")
+    };
+    anyhow!(HttpRefusal { status, message })
 }
 
 /// One server-sent event. `event` is empty when the server named none,
@@ -961,7 +1081,7 @@ async fn standing_get(
     client: reqwest::Client,
     url: String,
     headers: std::collections::BTreeMap<String, String>,
-    session: Arc<Mutex<Option<String>>>,
+    session: Arc<SessionId>,
     inner: Arc<ConnInner>,
     changed: mpsc::Sender<SchemaEvent>,
     generation: u64,
@@ -971,10 +1091,14 @@ async fn standing_get(
         _ = inner.ready.notified() => {}
         _ = stopped(&mut stop) => return,
     }
+    tokio::select! {
+        _ = session.established() => {}
+        _ = stopped(&mut stop) => return,
+    }
     let mut wait = Duration::from_secs(1);
     loop {
         let mut req = client.get(&url);
-        if let Some(sid) = session.lock().await.clone() {
+        if let Some(sid) = session.get().await {
             req = req.header("mcp-session-id", sid);
         }
         for (k, v) in &headers {
@@ -1034,7 +1158,7 @@ async fn dial_sse(
         cfg,
         &endpoint,
         client,
-        Arc::new(Mutex::new(None)),
+        Arc::new(SessionId::new()),
         changed.clone(),
         generation,
     );

@@ -27,7 +27,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tokio::task::JoinSet;
 
 use crate::auth;
-use crate::backend::{next_generation, Connection, ListedTools, SchemaEvent};
+use crate::backend::{next_generation, Connection, HttpRefusal, ListedTools, SchemaEvent};
 use crate::config::{self, Config, ServerConfig};
 use crate::names::{self, SEP};
 use crate::protocol::{self, RpcError, Tool};
@@ -1027,13 +1027,15 @@ fn same_backend(a: &ServerConfig, b: &ServerConfig) -> bool {
 /// A 401 that is about the token, not about a missing header. The
 /// challenge Linear sends for an expired bearer carries `invalid_token`;
 /// a server that only says 401 is treated the same, because that is all
-/// some of them say.
+/// some of them say. A 401 whose challenge names a header is not one of these.
 fn stale_token(err: &anyhow::Error) -> bool {
-    let text = err.to_string();
-    if !text.contains("HTTP 401") {
+    let Some(refusal) = err.downcast_ref::<HttpRefusal>() else {
+        return false;
+    };
+    if refusal.status != 401 {
         return false;
     }
-    text.contains("invalid_token") || !text.contains('(')
+    refusal.message.contains("invalid_token") || !refusal.message.contains('(')
 }
 
 /// The backend refused the call: a JSON-RPC invalid params or unknown

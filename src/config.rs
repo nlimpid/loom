@@ -252,8 +252,26 @@ pub fn save(path: &Path, cfg: &Config) -> Result<()> {
     }
     let text = serde_json::to_string_pretty(cfg)?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text + "\n").with_context(|| format!("writing {}", tmp.display()))?;
+    // The file holds bearer tokens. 0600, the same as the daemon token,
+    // so another user on the machine cannot read them.
+    write_private(&tmp, text + "\n")?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+fn write_private(path: &Path, text: String) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.write_all(text.as_bytes())?;
     Ok(())
 }
 

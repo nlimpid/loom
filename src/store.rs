@@ -58,6 +58,13 @@ impl Store {
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // The database holds access and refresh tokens. Restrict it the
+        // same way the daemon token is restricted.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch("ALTER TABLE servers ADD COLUMN redirect TEXT;")
             .ok();
         conn.execute_batch("ALTER TABLE servers ADD COLUMN expires_at INTEGER;")
@@ -126,17 +133,10 @@ impl Store {
         token_endpoint: &str,
         client_id: Option<&str>,
     ) -> Result<()> {
-        let mut cfg = config::load(cfg_path)?;
-        let server = cfg
-            .servers
-            .iter_mut()
-            .find(|s| s.name == name)
-            .with_context(|| format!("no server {name} in {}", cfg_path.display()))?;
-        server
-            .headers
-            .insert("Authorization".into(), format!("Bearer {access_token}"));
-        config::save(cfg_path, &cfg)?;
         let at = now();
+        // The database first. A refresh rotates the token, and writing
+        // loom.json before this would leave the new bearer in the file and
+        // the old refresh token in the database when the write fails.
         self.conn.execute(
             "UPDATE servers
              SET auth = 'signed-in', access_token = ?2, refresh_token = ?3, scope = ?4,
@@ -155,6 +155,16 @@ impl Store {
                 client_id
             ],
         )?;
+        let mut cfg = config::load(cfg_path)?;
+        let server = cfg
+            .servers
+            .iter_mut()
+            .find(|s| s.name == name)
+            .with_context(|| format!("no server {name} in {}", cfg_path.display()))?;
+        server
+            .headers
+            .insert("Authorization".into(), format!("Bearer {access_token}"));
+        config::save(cfg_path, &cfg)?;
         Ok(())
     }
 

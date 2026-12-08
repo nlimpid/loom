@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -49,6 +50,20 @@ struct Session {
     /// Outbound notifications (schema changes) for this session.
     tx: mpsc::Sender<Value>,
     initialized: bool,
+    /// The last request. A session that only POSTed has a drain task, and
+    /// nothing else removes it, so one that has been quiet is dropped.
+    seen: Instant,
+}
+
+/// How long a session that has not been used is kept. A client that is
+/// still there sends again and gets a new one. `LOOM_SESSION_TTL_SECS`
+/// overrides it, so a test can watch one expire.
+fn session_ttl() -> Duration {
+    let secs = std::env::var("LOOM_SESSION_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30 * 60);
+    Duration::from_secs(secs.max(1))
 }
 
 pub struct Front {
@@ -360,7 +375,14 @@ impl Front {
         {
             let mut sessions = self.sessions.lock().await;
             let initialized = sessions.get(&id).map(|s| s.initialized).unwrap_or(false);
-            sessions.insert(id.clone(), Session { tx, initialized });
+            sessions.insert(
+                id.clone(),
+                Session {
+                    tx,
+                    initialized,
+                    seen: Instant::now(),
+                },
+            );
         }
         let head = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n{SESSION_HEADER}: {id}\r\nconnection: close\r\n\r\n"
@@ -387,6 +409,7 @@ impl Front {
             Some(id) => (id.clone(), false),
             None => self.new_session(),
         };
+        self.sweep_sessions().await;
         let msg: Message = match serde_json::from_slice(body) {
             Ok(m) => m,
             Err(_) => {
@@ -415,6 +438,16 @@ impl Front {
         write_json(writer, 200, &session_id, &payload).await
     }
 
+    /// Drop sessions that have not been used within [`SESSION_TTL`]. A
+    /// client that comes back without one is given a new session, which is
+    /// what a POST without `mcp-session-id` already does.
+    async fn sweep_sessions(&self) {
+        let mut sessions = self.sessions.lock().await;
+        let now = Instant::now();
+        let ttl = session_ttl();
+        sessions.retain(|_, session| now.duration_since(session.seen) < ttl);
+    }
+
     fn new_session(&self) -> (String, bool) {
         let n = self.next_session.fetch_add(1, Ordering::Relaxed);
         (format!("loom-{n}"), true)
@@ -424,6 +457,7 @@ impl Front {
         let mut sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get_mut(id) {
             session.initialized = true;
+            session.seen = Instant::now();
         } else {
             let (tx, mut rx) = mpsc::channel(32);
             // Nobody is reading this session's stream. Drain so fanout's
@@ -434,6 +468,7 @@ impl Front {
                 Session {
                     tx,
                     initialized: true,
+                    seen: Instant::now(),
                 },
             );
         }
@@ -784,6 +819,7 @@ pub async fn serve_stdio(pool: Arc<Pool>) -> anyhow::Result<()> {
             Session {
                 tx,
                 initialized: true,
+                seen: Instant::now(),
             },
         );
         rx

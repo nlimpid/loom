@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
+use tokio::task::JoinSet;
 
 use crate::config::{ServerConfig, Transport};
 use crate::protocol::{Message, Tool, ToolList};
@@ -75,6 +76,10 @@ enum Pending {
 
 struct ConnInner {
     send: mpsc::Sender<Vec<u8>>,
+    /// HTTP only: the queue `send` writes, so a timed-out request can be
+    /// taken out before its POST starts. `None` for stdio and SSE, whose
+    /// bytes are written as they arrive and cannot be unsent.
+    http: Option<HttpQueue>,
     pending: Mutex<HashMap<String, Pending>>,
     child: Mutex<Option<Child>>,
     /// Set once `initialize` has been answered. The standing GET waits for
@@ -93,6 +98,7 @@ impl ConnInner {
     fn new(send: mpsc::Sender<Vec<u8>>, child: Option<Child>) -> Arc<Self> {
         Arc::new(Self {
             send,
+            http: None,
             pending: Mutex::new(HashMap::new()),
             child: Mutex::new(child),
             ready: Notify::new(),
@@ -138,11 +144,12 @@ impl Connection {
         let msg = Message::request(id.clone(), method, params);
         let raw = serde_json::to_vec(&msg)?;
         let (tx, rx) = oneshot::channel();
+        let key = id_key(&id);
         {
             let mut pending = self.inner.pending.lock().await;
-            pending.insert(id_key(&id), Pending::Wait(tx));
+            pending.insert(key.clone(), Pending::Wait(tx));
             if self.is_closed() {
-                pending.remove(&id_key(&id));
+                pending.remove(&key);
                 return Err(anyhow!("{}: process exited", self.server));
             }
         }
@@ -151,10 +158,22 @@ impl Connection {
             .send(raw)
             .await
             .map_err(|_| anyhow!("{}: connection closed", self.server))?;
-        let reply = tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| anyhow!("{}: {method} did not answer in {}s", self.server, timeout.as_secs()))?
-            .map_err(|_| anyhow!("{}: connection closed while waiting for {method}", self.server))?;
+        let reply = match tokio::time::timeout(timeout, rx).await {
+            Ok(reply) => reply.map_err(|_| anyhow!("{}: connection closed while waiting for {method}", self.server))?,
+            // The deadline passed and nobody answered. Drop the pending
+            // entry so the worker that still holds the POST does not
+            // deliver the reply to a caller that already gave up.
+            Err(_) => {
+                self.inner.pending.lock().await.remove(&key);
+                // Still queued: take it out, so the POST never starts. Already
+                // on the wire: nothing can unsend it, and the reply finds no
+                // one waiting.
+                if let Some(http) = &self.inner.http {
+                    http.cancel(&key).await;
+                }
+                return Err(anyhow!("{}: {method} did not answer in {}s", self.server, timeout.as_secs()));
+            }
+        };
         // The worker reports its own failure, a 401 included, through the
         // same channel. That is the error the caller should see: wrapping
         // it as a closed connection would hide the status the refresh
@@ -387,15 +406,23 @@ async fn fail_pending(inner: &ConnInner, err: anyhow::Error) {
 
 /// One client per connection, so its POSTs reuse a kept-alive connection
 /// and, for `https://`, a TLS session already negotiated. No overall
-/// timeout: the standing GET is meant to stay open, and every request
-/// already runs under the caller's deadline.
+/// timeout: the standing GET is meant to stay open. A single POST is
+/// bounded in `http_post`, so one that never answers cannot hold a
+/// connection the next call needs.
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(8)
         .build()
         .context("http client")
 }
+
+/// Longer than any `callSecs` a config accepts, and shorter than forever.
+/// A POST that outlives the caller is dropped with the task that sent it;
+/// this only bounds one whose caller is still waiting. It is not on the
+/// client: the standing GET has to stay open.
+const POST_DEADLINE: Duration = Duration::from_secs(120);
 
 async fn dial_http(
     cfg: &ServerConfig,
@@ -429,41 +456,46 @@ fn post_worker(
     changed: mpsc::Sender<SchemaEvent>,
     generation: u64,
 ) -> Connection {
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-    let inner = ConnInner::new(tx, None);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+    let queued = HttpQueue::new(rx);
+    let mut inner = ConnInner::new(tx, None);
+    // The same queue the worker reads, so a timeout can pull its message
+    // out before the POST starts.
+    {
+        let inner = Arc::get_mut(&mut inner).expect("just created");
+        inner.http = Some(queued.clone());
+    }
     let endpoint = endpoint.to_string();
     let headers = cfg.headers.clone();
     let name = cfg.name.clone();
     let reader_inner = inner.clone();
     let reader_changed = changed.clone();
+    let queued = queued.clone();
 
+    // One task per POST. The next message is sent while the previous POST
+    // is still unanswered, so a slow tool does not hold the one after it.
+    // A caller that gave up pulls its message out of `queued` before this
+    // reads it, so the POST never starts.
     tokio::spawn(async move {
-        while let Some(bytes) = rx.recv().await {
-            match http_post(&client, &endpoint, &headers, &session, &bytes).await {
-                Ok(HttpReply::Json(text)) => {
-                    if let Ok(msg) = serde_json::from_str::<Message>(&text) {
-                        handle_incoming(&name, msg, &reader_inner, &reader_changed, generation).await;
-                    }
+        let mut posts = JoinSet::new();
+        loop {
+            tokio::select! {
+                bytes = queued.recv() => {
+                    let Some(bytes) = bytes else { break };
+                    let client = client.clone();
+                    let endpoint = endpoint.clone();
+                    let headers = headers.clone();
+                    let session = session.clone();
+                    let inner = reader_inner.clone();
+                    let changed = reader_changed.clone();
+                    let name = name.clone();
+                    posts.spawn(async move {
+                        post_one(&client, &endpoint, &headers, &session, &bytes, &name, &inner, &changed, generation).await;
+                    });
                 }
-                Ok(HttpReply::Sse(events)) => {
-                    for text in events {
-                        if let Ok(msg) = serde_json::from_str::<Message>(&text) {
-                            handle_incoming(&name, msg, &reader_inner, &reader_changed, generation).await;
-                        }
-                    }
-                }
-                // Fail the request this POST carried and keep the loop: each
-                // POST is its own exchange, so one refused or dropped POST
-                // says nothing about the next. A notification has no one
-                // waiting on it.
-                Err(e) => {
-                    tracing::warn!(server = %name, "http post: {e}");
-                    let id = serde_json::from_slice::<Message>(&bytes).ok().and_then(|m| m.id);
-                    if let Some(id) = id {
-                        let waiting = reader_inner.pending.lock().await.remove(&id_key(&id));
-                        if let Some(Pending::Wait(tx)) = waiting {
-                            let _ = tx.send(Err(e));
-                        }
+                Some(joined) = posts.join_next(), if !posts.is_empty() => {
+                    if let Err(e) = joined {
+                        tracing::warn!(server = %name, "http post task: {e}");
                     }
                 }
             }
@@ -482,6 +514,107 @@ enum HttpReply {
     Sse(Vec<String>),
 }
 
+/// The messages waiting for a POST, shared by the worker and by a caller
+/// that timed out. `cancel` pulls one out so its POST never starts.
+#[derive(Clone)]
+struct HttpQueue {
+    inner: Arc<Mutex<HttpQueueInner>>,
+}
+
+struct HttpQueueInner {
+    rx: mpsc::Receiver<Vec<u8>>,
+    held: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+impl HttpQueue {
+    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HttpQueueInner { rx, held: VecDeque::new(), closed: false })),
+        }
+    }
+
+    /// The next message whose caller is still waiting. `None` once the
+    /// connection has stopped sending and the queue is empty.
+    async fn recv(&self) -> Option<Vec<u8>> {
+        let mut inner = self.inner.lock().await;
+        loop {
+            if let Some(bytes) = inner.held.pop_front() {
+                return Some(bytes);
+            }
+            if inner.closed {
+                return None;
+            }
+            match inner.rx.recv().await {
+                Some(bytes) => return Some(bytes),
+                None => inner.closed = true,
+            }
+        }
+    }
+
+    /// Drop the queued request `key` names. A request the worker already
+    /// took is on the wire, and this does not touch it. Runs on the
+    /// caller's task: a spawned task would race the worker for the lock
+    /// and could lose, which is the late delivery this exists to stop.
+    async fn cancel(&self, key: &str) {
+        let mut inner = self.inner.lock().await;
+        while let Ok(bytes) = inner.rx.try_recv() {
+            inner.held.push_back(bytes);
+        }
+        let mut kept = VecDeque::new();
+        while let Some(bytes) = inner.held.pop_front() {
+            let id = serde_json::from_slice::<Message>(&bytes).ok().and_then(|m| m.id);
+            if id.as_ref().map(id_key).as_deref() == Some(key) {
+                continue;
+            }
+            kept.push_back(bytes);
+        }
+        inner.held = kept;
+    }
+}
+
+/// Send one POST and hand back whatever it carried. A reply whose caller
+/// already gave up finds no one in `pending`, and is ignored.
+async fn post_one(
+    client: &reqwest::Client,
+    endpoint: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    session: &Mutex<Option<String>>,
+    bytes: &[u8],
+    name: &str,
+    inner: &ConnInner,
+    changed: &mpsc::Sender<SchemaEvent>,
+    generation: u64,
+) {
+    match http_post(client, endpoint, headers, session, bytes).await {
+        Ok(HttpReply::Json(text)) => {
+            if let Ok(msg) = serde_json::from_str::<Message>(&text) {
+                handle_incoming(name, msg, inner, changed, generation).await;
+            }
+        }
+        Ok(HttpReply::Sse(events)) => {
+            for text in events {
+                if let Ok(msg) = serde_json::from_str::<Message>(&text) {
+                    handle_incoming(name, msg, inner, changed, generation).await;
+                }
+            }
+        }
+        // Fail the request this POST carried. Each POST is its own
+        // exchange, so one refused or dropped POST says nothing about the
+        // next. A notification has no one waiting on it.
+        Err(e) => {
+            tracing::warn!(server = %name, "http post: {e}");
+            let id = serde_json::from_slice::<Message>(bytes).ok().and_then(|m| m.id);
+            if let Some(id) = id {
+                let waiting = inner.pending.lock().await.remove(&id_key(&id));
+                if let Some(Pending::Wait(tx)) = waiting {
+                    let _ = tx.send(Err(e));
+                }
+            }
+        }
+    }
+}
+
 /// One POST. The session id and the configured headers go on every
 /// request: a bearer token has to be on each call, not just the first.
 async fn http_post(
@@ -493,6 +626,7 @@ async fn http_post(
 ) -> Result<HttpReply> {
     let mut req = client
         .post(url)
+        .timeout(POST_DEADLINE)
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .body(body.to_vec());

@@ -15,8 +15,10 @@ jobs:
       # the checks below run. Building on that version with --locked fails
       # when Cargo.lock needs a newer Rust than the pin, so the two cannot
       # drift apart unnoticed.
+      # `toolchain install --component` installs the toolchain and not the
+      # components, so fmt and clippy are added on their own.
       - name: Install the pinned toolchain
-        run: rustup toolchain install --component clippy,rustfmt
+        run: rustup toolchain install && rustup component add clippy rustfmt
       - uses: actions/cache@v4
         with:
           path: |

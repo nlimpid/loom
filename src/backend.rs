@@ -224,7 +224,7 @@ impl Connection {
         for _ in 0..MAX_TOOL_PAGES {
             let params = cursor.as_ref().map(|c| json!({"cursor": c}));
             let result = self.request("tools/list", params, timeout).await?;
-            let page: ToolList = serde_json::from_value(result).unwrap_or_default();
+            let page = parse_tool_page(&self.server, &result)?;
             all.extend(page.tools);
             match page.next_cursor {
                 Some(next) if Some(&next) != cursor.as_ref() && !next.is_empty() => cursor = Some(next),
@@ -256,6 +256,32 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.inner.stop.send_replace(true);
     }
+}
+
+/// One page of `tools/list`. A tool with no name is skipped and reported;
+/// a page that is not a list at all is a failure, so the caller keeps the
+/// list it already had instead of storing an empty one.
+fn parse_tool_page(server: &str, result: &Value) -> Result<ToolList> {
+    let tools = result.get("tools").context(format!("{server}: tools/list returned no tools array"))?;
+    let entries = tools.as_array().with_context(|| format!("{server}: tools/list returned no tools array"))?;
+    let mut page = ToolList { tools: Vec::new(), next_cursor: None };
+    let mut skipped = 0usize;
+    for entry in entries {
+        match serde_json::from_value::<Tool>(entry.clone()) {
+            Ok(tool) if !tool.name.is_empty() => page.tools.push(tool),
+            _ => {
+                skipped += 1;
+                tracing::warn!(server = %server, "skipping a tool with no name: {entry}");
+            }
+        }
+    }
+    // Every tool was unreadable. Storing nothing would wipe the list the
+    // server had, so this is a failure and the previous list stays.
+    if page.tools.is_empty() && skipped > 0 {
+        anyhow::bail!("{server}: tools/list had {skipped} tool(s) and none had a name");
+    }
+    page.next_cursor = result.get("nextCursor").and_then(|c| c.as_str()).map(str::to_string);
+    Ok(page)
 }
 
 fn id_key(id: &Value) -> String {

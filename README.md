@@ -31,7 +31,7 @@ loom serve
 loom mcp          # the JSON entry an agent pastes into its config
 ```
 
-Adding an HTTP server prints the address of the sign-in page, with the daemon's token on it. A server that wants a browser login shows a button there; clicking it opens that server's consent page, and the redirect back writes the token into `loom.json` and into `loom.db` next to it. A running daemon notices the write and sends the token on the next call. `loom status` reads the same database, so the two agree.
+Adding an HTTP server prints the address of the sign-in page. Through `PUBLIC_URL` that address carries the daemon's token, because the page refuses a request without it; on this machine the page checks the peer instead, and the token stays out of the terminal. A server that wants a browser login shows a button there. The button opens loom's own page, which shows the authorization server's consent address; opening that and allowing it sends the browser back, and the callback writes the token into `loom.json` and into `loom.db` next to it. A running daemon notices the write and sends the token on the next call. `loom status` reads the same database, so the two agree.
 
 `loom mcp` prints:
 
@@ -73,7 +73,7 @@ A stdio server is started on the first list or call and stopped after `idleSecs`
 
 A backend changes its tools in either of two ways, and both are forwarded:
 
-- It sends `notifications/tools/list_changed`. A stdio server writes it on stdout. A Streamable HTTP server can put it in a POST reply or on its own event stream: after `initialize` loom holds a `GET` on the server's URL open for that stream, reopens it when the server closes it, and stops asking if the server answers 405. An SSE server sends it on the stream loom already reads; when that stream ends, the connection is dropped like a stdio server whose process exited. Loom marks that server's cached list stale, asks again, and sends the same notification to every client that has initialized. Lists and calls that arrive meanwhile wait for that answer. A client holding the SSE stream (`GET /mcp`) receives it as an event. A client that only POSTs learns on its next `tools/list`.
+- It sends `notifications/tools/list_changed`. A stdio server writes it on stdout. A Streamable HTTP server can put it in a POST reply or on its own event stream: after `initialize` loom holds a `GET` on the server's URL open for that stream, reopens it when the server closes it, and stops asking if the server answers 405. An SSE server sends it on the stream loom already reads; when that stream ends, the connection is dropped like a stdio server whose process exited. Loom marks that server's cached list stale, asks again, and sends the same notification to every session. Lists and calls that arrive meanwhile wait for that answer. A client holding the SSE stream (`GET /mcp`) receives it as an event. A client that only POSTs learns on its next `tools/list`.
 - It says nothing, but the next `tools/list` differs. Loom finds out because it asks again: a call made against a list older than `revalidateSecs` (30) is answered from that list and re-lists behind it, and the first call after a server restarts lists the new process before the call reaches it. A list that differs replaces the cache, the old one is kept as the previous list, and every client is told, the same as for the notification. A call to a tool that was not in the client's last list still resolves: `<server>__<tool>` is enough, so a tool that appeared in the change can be called before the client has listed again.
 
 Re-listing is driven by calls, never by a timer, so a stopped server is not woken to be polled. A `tools/list` from a client answers from the cache whenever there is one. Two callers that need the same re-list share it.
@@ -91,7 +91,7 @@ Each server's last list, and the previous list with when it changed, is saved to
 `loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]` is one `POST /api/call` to the running daemon. The daemon reads the flags against that server's schema as it is now, so the flags a tool takes are the ones it lists today. Only the named server is started or listed. `loom call <server> <tool> --help` prints the schema as flags.
 
 - Names are matched in kebab case: `create_issue`, `create-issue` and `createIssue` are one name, and an exact match wins. Two listed names that fold together are refused as ambiguous, naming both.
-- A boolean flag is `--x` or `--x=false`, and `--no-x` when the schema has no `no-x`. A string takes the next word as typed, even `-5` or `0123`. An integer keeps every digit. Repeating an array flag appends. Anything else is read as JSON, or sent as a string.
+- A boolean flag is `--x` or `--x=false`, and `--no-x` when the schema has no `no-x`. A string takes the next word as typed, even `-5` or `0123`. An integer keeps every digit. Repeating an array flag appends, including one whose items are objects. Anything else is read as JSON, or sent as a string.
 - `--json` is the base the flags are laid over. After the tool name, `--json`, `--output` and `--help` are loom's only when the schema has no property of that name.
 - A call is made against the cached list. A refusal (unknown tool, unknown flag, missing or bad value) is made only after listing that server again, so a flag the backend added without saying so is accepted. An unknown flag is refused only when the schema closes its properties; with `additionalProperties: true` or a top-level `anyOf`, `oneOf`, `allOf` or `$ref`, it is sent and the backend decides.
 - An unknown flag says why. A flag that was in the list before the server's last change says when it went: `--limit was removed from the schema at 14:02 UTC`, with `removed: true` in the 422. Otherwise a flag close to a current one gets `did you mean --limit` and `suggest`, and anything else gets the tool's flags. `--help` marks each flag that change added, `new since 14:02 UTC`.
@@ -103,7 +103,7 @@ Each server's last list, and the previous list with when it changed, is saved to
 ## What it does not do
 
 - No resources or prompts. `resources/list` and `prompts/list` answer empty.
-- No login for a server that will not register an unknown client. GitHub's remote server is one of those: it needs a personal access token in `--header`. A server that does register one, as Linear does, is signed in from the page at `/`: the button opens that server's own consent page, and the callback writes the token. A refresh token from that login is exchanged when the access token is inside its last minute, and once after a 401, so the browser step is not repeated for every expiry. The page and `loom status` show when the access token expires.
+- No login for a server that will not register an unknown client. GitHub's remote server is one of those: it needs a personal access token in `--header`. A server that does register one, as Linear does, is signed in from the page at `/`: the button opens loom's page, which shows that server's consent address, and the callback writes the token. A refresh token from that login is exchanged when the access token is inside its last minute, and once after a 401, so the browser step is not repeated for every expiry. The page and `loom status` show when the access token expires.
 - One set of servers for every client. Magpie's per-agent ticks and per-project sets are not here.
 
 ## Layout
@@ -119,14 +119,21 @@ Each server's last list, and the previous list with when it changed, is saved to
 | `src/protocol.rs` | JSON-RPC and the MCP messages loom speaks |
 | `src/commands.rs` | Flags bound to a live schema, and help from it |
 | `src/control.rs` | `POST /api/call`, the route `loom call` uses |
-| `src/config.rs` | `loom.json` |
+| `src/config.rs` | `loom.json`, the state directory, the daemon token |
+| `src/auth.rs` | The browser login: register, consent, the code exchange, refresh |
+| `src/login_page.rs` | The sign-in pages |
+| `src/store.rs` | The login database |
+| `src/lib.rs` | The engine the daemon and the tests share |
 | `src/cli.rs`, `src/main.rs` | The command |
+| `macos/` | The window. It talks to the daemon's control API and starts nothing the daemon has not generated |
 
 ## Tests
 
 ```sh
 cargo test
 ```
+
+The stand-ins are Python, so `python3` has to be on `PATH`. A checkout without it fails the tests that start one, not the ones that speak HTTP themselves.
 
 `tests/schema_change.rs` starts a backend that grows a tool's `inputSchema` and sends `notifications/tools/list_changed`. The pool's notice carries the grown schema, and the next `tools/list` is that schema, not the one from before the call. The same file runs a Streamable HTTP backend that sends the notification only on its `GET` stream, never in a POST reply, so it reaches the pool only through the stream loom holds open. `tests/freshness.rs` covers when the cache is trusted: a silent change is found after `revalidateSecs`, a list does not start a stopped server, a crashed backend is started and listed again on the next call, a failing server is not dialed again within `retrySecs`, concurrent calls share one re-list, and a rejected call carries the schema change. `tests/http_roundtrip.rs` does `initialize`, `tools/list` and `tools/call` over HTTP. Those backends are each a Python script in the test, which is enough to pin the protocol but not a server anyone else runs.
 
@@ -138,6 +145,8 @@ cargo test --test everything_server
 ```
 
 `LOOM_EVERYTHING` points at `dist/index.js` of a copy that is not on the global npm root.
+
+`tests/broken_config.rs` is a `loom.json` that will not parse: `loom server add` fails and the file is unchanged. `tests/login_begin.rs` is the browser step after `add-url`, through to the consent address. `tests/window_api.rs` is the window's routes, including a server it added showing on the sign-in page and leaving when it is removed. `tests/bound_addr.rs` is `loom serve --addr` writing the address it bound, and `loom mcp` printing that instead of the port in the file. `tests/session_expiry.rs` drops a session that went quiet and keeps one that kept listing. `tests/refresh.rs` refreshes a rejected token and does not send the tool call a second time. `tests/refresh_keeps_list.rs` keeps a server's tool list across that refresh. `tests/call_api.rs`, `tests/http_calls.rs`, `tests/http_guard.rs`, `tests/proxy.rs`, `tests/router_suffix.rs`, `tests/persisted_lists.rs`, `tests/malformed_tool.rs`, `tests/sign_in_guard.rs` and `tests/private_files.rs` cover the call route, concurrent HTTP calls, who may reach `/mcp`, the proxy, suffixed tool names, lists kept across a restart, a tool with no name, who may open the sign-in pages, and the mode of the files that hold tokens.
 
 `tests/auth.rs` covers the ways a server that wants a token takes one. GitHub's remote server (`api.githubcopilot.com/mcp/`) and Linear's (`mcp.linear.app/mcp`) both want `Authorization: Bearer`, and each answers a missing token with a different 401 from a rejected one. Sentry's remote server takes an upstream token as `Authorization: Sentry-Bearer` and rejects a bad one inside `whoami`, after listing. DomainTools takes the key in `X-Api-Key` and names that header when it is wrong. A stdio server gets its token from the environment loom was configured with, which `tests/gated.mjs` checks by refusing any other value. These hit the public servers, so they need a network; none of them needs an account.
 

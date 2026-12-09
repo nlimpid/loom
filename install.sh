@@ -1,11 +1,10 @@
 #!/bin/sh
 # loom installer: curl -fsSL https://raw.githubusercontent.com/nlimpid/loom/main/install.sh | sh
 #
-# macOS: puts loom.app in /Applications (~/Applications when that is not
-# writable) and copies the daemon to ~/.local/bin/loom. The app window is
-# not that command: running it from a shell makes macOS kill it.
-# Linux and Windows: the same app, from the archive nsh names for that
-# machine, into ~/.local/opt, with the command linked the same way.
+# macOS only: the release publishes a macOS build. The script puts
+# loom.app in /Applications (~/Applications when that is not writable) and
+# copies the daemon to ~/.local/bin/loom. The app window is not that
+# command: running it from a shell makes macOS kill it.
 #
 # A later release is the same command. The script reads latest.json, the
 # manifest the app itself checks, and installs only a newer version. The
@@ -22,8 +21,6 @@
 set -eu
 
 repository=nlimpid/loom
-app_id=dev.nsh.loom
-app_name=loom
 bin="${LOOM_BIN_DIR:-$HOME/.local/bin}"
 requested="${LOOM_VERSION:-}"
 check=
@@ -62,8 +59,12 @@ case "$HOME" in
   /*) ;;
   *) HOME=$(cd "$HOME" && pwd) ;;
 esac
-mkdir -p "$bin"
-bin=$(cd "$bin" && pwd)
+# `--check` installs nothing, including the directory the command would go in.
+# Resolving it with `cd` creates it, so that waits until something is installed.
+if [ -z "$check" ]; then
+  mkdir -p "$bin"
+  bin=$(cd "$bin" && pwd)
+fi
 
 # Native processor. A shell under Rosetta reports x86_64 on Apple silicon.
 machine=$(uname -m)
@@ -73,17 +74,7 @@ fi
 case "$(uname -s)/$machine" in
   Darwin/arm64) platform=macos-aarch64; os=darwin ;;
   Darwin/x86_64) platform=macos-x86_64; os=darwin ;;
-  Linux/x86_64|Linux/amd64) platform=linux-x86_64; os=linux ;;
-  Linux/aarch64|Linux/arm64) platform=linux-aarch64; os=linux ;;
-  MINGW*|MSYS*|CYGWIN*)
-    case "$machine" in
-      x86_64|amd64) platform=windows-x86_64 ;;
-      aarch64|arm64) platform=windows-aarch64 ;;
-      *) die "unsupported CPU: $machine" ;;
-    esac
-    os=windows
-    ;;
-  *) die "unsupported system: $(uname -s) $machine" ;;
+  *) die "loom publishes a macOS build; this machine is $(uname -s) $machine" ;;
 esac
 
 # 1 when a is strictly newer than b. Both are dotted numbers; a missing
@@ -129,10 +120,7 @@ installed_version() {
       ' "$plist"
       ;;
     *)
-      exe=$HOME/.local/opt/loom/loom
-      [ "$os" = windows ] && exe=$HOME/.local/opt/loom/loom.exe
-      [ -x "$exe" ] || return 0
-      "$exe" --version 2>/dev/null | awk '{ print $NF; exit }'
+      return 0
       ;;
   esac
 }
@@ -159,13 +147,18 @@ manifest_of() {
     url="https://github.com/$repository/releases/download/v${tag#v}/latest.json"
   fi
   err=$tmp/manifest.err
-  if curl -fsSL -o "$tmp/latest.json" "$url" 2>"$err"; then
+  code=$tmp/manifest.code
+  # -f makes any non-2xx exit 22, so the status is what tells a missing
+  # release from one GitHub refused or could not serve.
+  if curl -fsSL -o "$tmp/latest.json" -w '%{http_code}' "$url" >"$code" 2>"$err"; then
     return 0
   fi
-  if grep -q '(22)' "$err"; then
+  status=$(cat "$code" 2>/dev/null || true)
+  if [ "$status" = 404 ]; then
     return 1
   fi
   cat "$err" >&2
+  [ -n "$status" ] && printf 'loom: the manifest answered HTTP %s\n' "$status" >&2
   return 2
 }
 
@@ -268,6 +261,18 @@ place_command() {
 }
 
 have=$(installed_version || true)
+if [ -n "$check" ]; then
+  if [ -n "$have" ] && [ "$(newer "$version" "$have")" != 1 ]; then
+    say "loom $have is current"
+  elif [ -n "$have" ]; then
+    say "loom $version is out (you have $have)"
+    say "$asset_url"
+  else
+    say "loom $version is out"
+    say "$asset_url"
+  fi
+  exit 0
+fi
 if [ -z "$requested" ] && [ -n "$have" ] && [ "$(newer "$version" "$have")" != 1 ]; then
   # The app may already be current while the command still points at the
   # window. That link is what a shell kills. Repair it without downloading.
@@ -275,16 +280,6 @@ if [ -z "$requested" ] && [ -n "$have" ] && [ "$(newer "$version" "$have")" != 1
     place_command || die "could not put the loom command on PATH"
   fi
   say "loom $have is current"
-  [ -n "$check" ] && exit 0
-  exit 0
-fi
-if [ -n "$check" ]; then
-  if [ -n "$have" ]; then
-    say "loom $version is out (you have $have)"
-  else
-    say "loom $version is out"
-  fi
-  say "$asset_url"
   exit 0
 fi
 
@@ -336,38 +331,6 @@ case "$os" in
     place_command || die "the app shipped no loom command"
     say "installed $apps/loom.app"
     ;;
-  linux|windows)
-    dest=$HOME/.local/opt/loom
-    rm -rf "$tmp/unpacked" "$dest.new"
-    mkdir -p "$tmp/unpacked"
-    case "$asset_file" in
-      *.zip) unzip -q "$tmp/$asset_file" -d "$tmp/unpacked" ;;
-      *) tar -xzf "$tmp/$asset_file" -C "$tmp/unpacked" ;;
-    esac
-    # nsh names the directory after the app: loom/loom, or loom/loom.exe.
-    inner=$tmp/unpacked/loom
-    [ -d "$inner" ] || die "$asset_file holds no loom directory"
-    if [ "$os" = windows ]; then
-      [ -f "$inner/loom.exe" ] || die "$asset_file holds no loom.exe"
-    else
-      [ -f "$inner/loom" ] || die "$asset_file holds no loom"
-    fi
-    mkdir -p "$(dirname "$dest")"
-    mv "$inner" "$dest.new"
-    rm -rf "$dest.old"
-    [ ! -e "$dest" ] || mv "$dest" "$dest.old"
-    if ! mv "$dest.new" "$dest"; then
-      [ ! -e "$dest.old" ] || mv "$dest.old" "$dest"
-      die "could not replace $dest"
-    fi
-    rm -rf "$dest.old"
-    if [ "$os" = windows ]; then
-      ln -sfn "$dest/loom.exe" "$bin/loom"
-    else
-      ln -sfn "$dest/loom" "$bin/loom"
-    fi
-    say "installed $dest"
-    ;;
 esac
 
 say "installed $bin/loom"
@@ -375,8 +338,4 @@ case ":$PATH:" in
   *":$bin:"*) ;;
   *) say "add $bin to your PATH to run loom from a terminal" ;;
 esac
-if [ "$os" = darwin ]; then
-  say "open it: open -a loom"
-else
-  say "run it: loom"
-fi
+say "open it: open -a loom"

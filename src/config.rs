@@ -2,8 +2,8 @@
 //!
 //! One file, `loom.json`, next to the state directory (default
 //! `~/.config/loom`). Servers are stdio commands or HTTP/SSE URLs. The
-//! file is the source of truth; the running daemon reloads it when the
-//! CLI writes it, and again on `SIGHUP`.
+//! file is the source of truth. The running daemon watches it and reloads
+//! when the CLI writes it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -204,6 +204,37 @@ pub fn config_path() -> PathBuf {
 
 pub fn token_path() -> PathBuf {
     state_dir().join("token")
+}
+
+/// Where a running daemon bound, `host:port`. `loom serve --addr` and
+/// `--lan` listen somewhere other than what `loom.json` says, and the CLI
+/// and the window both need the address that is actually open.
+pub fn listen_path() -> PathBuf {
+    state_dir().join("listen")
+}
+
+/// The address a running daemon bound, when it has written one. Absent
+/// when no daemon has started in this state directory, in which case the
+/// caller uses the address in `loom.json`.
+pub fn bound_addr() -> Option<String> {
+    let text = std::fs::read_to_string(listen_path()).ok()?;
+    let addr = text.trim();
+    (!addr.is_empty()).then(|| addr.to_string())
+}
+
+/// Record the address [`crate::server::Front::serve`] bound. The host is
+/// rewritten when it is unspecified: a browser and the CLI cannot connect
+/// to `0.0.0.0`.
+pub fn write_bound_addr(addr: std::net::SocketAddr) -> Result<()> {
+    let host = match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => "::1".to_string(),
+        other => other.to_string(),
+    };
+    std::fs::create_dir_all(state_dir())
+        .with_context(|| format!("creating {}", state_dir().display()))?;
+    std::fs::write(listen_path(), format!("{host}:{}\n", addr.port()))
+        .with_context(|| format!("writing {}", listen_path().display()))
 }
 
 /// The daemon's bearer token: 32 random bytes as hex, in `state_dir()/token`,

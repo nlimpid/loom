@@ -2,7 +2,9 @@
 // (`src/control.rs`); the daemon reloads its pool when the file changes,
 // so a server added here is a server the next MCP tools/list sees.
 
-export const DEFAULT_DAEMON = "http://127.0.0.1:3427";
+import { DEFAULT_PORT } from "./daemon";
+
+export const DEFAULT_DAEMON = `http://127.0.0.1:${DEFAULT_PORT}`;
 
 export interface ServerRow {
   name: string;

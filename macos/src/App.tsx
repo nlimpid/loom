@@ -3,9 +3,9 @@ import { Button, Input, Switch } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { promptForUpdate } from "nsh/updater";
 import { api, how, setToken, splitCommand, type ServerRow, type Status, type ToolRow } from "./api";
-import { ensureDaemon } from "./daemon";
+import { DEFAULT_PORT, ensureDaemon } from "./daemon";
 
-const daemon = signal("http://127.0.0.1:3427");
+const daemon = signal(`http://127.0.0.1:${DEFAULT_PORT}`);
 const status = signal<Status | null>(null);
 const down = signal<string | null>(null);
 const servers = signal<ServerRow[]>([]);
@@ -35,7 +35,7 @@ async function refresh() {
     // hangs in this window, so the header is derived from the list.
     status.set({
       running: true,
-      listen: "127.0.0.1:3427",
+      listen: daemon().replace(/^https?:\/\//, ""),
       mcp: `${base}/mcp`,
       config: "",
       servers: list.servers.length,
@@ -233,7 +233,7 @@ function ServerRow(props: { server: ServerRow }) {
                 None listed yet. A server that changes a tool's schema says so, and the next list is the new one.
               </Text>
             ) : (
-              mine.map((tool) => <ToolLine tool={tool} />)
+              mine.map((tool) => <ToolLine server={server.name} tool={tool} />)
             )}
           </View>
           <View class="flex-row">
@@ -264,18 +264,23 @@ function Meta(props: { k: string; v: string }) {
   );
 }
 
-/** `github__create_issue` is the command `loom call github create-issue`. */
-function commandOf(routerName: string): string {
-  const [server, tool] = routerName.split("__");
+/**
+ * `github__create_issue` is the command `loom call github create-issue`.
+ * The server name is taken whole: it may itself contain `__`, and splitting
+ * the router name on the first `__` names a server that does not exist.
+ */
+function commandOf(server: string, routerName: string): string {
+  const prefix = `${server}__`;
+  const tool = routerName.startsWith(prefix) ? routerName.slice(prefix.length) : routerName;
   if (!tool) return `loom call ${routerName}`;
   return `loom call ${server} ${tool.replaceAll("_", "-")}`;
 }
 
-function ToolLine(props: { tool: ToolRow }) {
+function ToolLine(props: { server: string; tool: ToolRow }) {
   const args = Object.keys(props.tool.inputSchema?.properties ?? {});
   return (
     <View class="gap-0.5 rounded-lg bg-secondary px-2.5 py-1.5">
-      <Text class="font-mono text-[11.5px] text-foreground">{commandOf(props.tool.name)}</Text>
+      <Text class="font-mono text-[11.5px] text-foreground">{commandOf(props.server, props.tool.name)}</Text>
       <Text class="text-[11.5px] text-muted-foreground" style={{ numberOfLines: 1 }}>
         {props.tool.description || (args.length ? args.join(", ") : "no arguments")}
       </Text>

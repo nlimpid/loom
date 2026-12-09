@@ -185,7 +185,13 @@ impl Front {
 
     pub async fn serve(self: Arc<Self>, addr: &str) -> anyhow::Result<()> {
         let listener = TcpListener::bind(addr).await?;
-        *self.bound.write().await = Some(listener.local_addr()?);
+        let bound = listener.local_addr()?;
+        *self.bound.write().await = Some(bound);
+        // The CLI and the window read this. `loom.json` names the address
+        // the daemon was configured with, which `--addr` and `--lan` override.
+        if let Err(e) = config::write_bound_addr(bound) {
+            tracing::warn!("could not record the bound address: {e}");
+        }
         tracing::info!(%addr, "loom listening");
         loop {
             let (socket, peer) = listener.accept().await?;

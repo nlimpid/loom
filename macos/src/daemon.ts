@@ -12,7 +12,8 @@ import { Daemon } from "loom-native";
 
 import daemonBinary from "../bin/loom?url";
 
-const PORT = 3427;
+/** The port the window starts a daemon on, when nothing has written one. */
+export const DEFAULT_PORT = 3427;
 
 export interface DaemonStart {
   address: string;
@@ -62,17 +63,25 @@ async function bundledPath(): Promise<string> {
 }
 
 /**
- * The daemon token, read from `~/.config/loom/token`. Every `/api` route
- * requires it. A daemon started with `LOOM_HOME` or `XDG_CONFIG_HOME`
- * keeps its token somewhere else, so a 401 from the probe is a daemon
- * this window cannot authenticate to, not a missing one.
+ * The state directory the daemon uses: `LOOM_HOME`, then
+ * `$XDG_CONFIG_HOME/loom`, then `~/.config/loom`. The token and the bound
+ * address are both read from here. Reading only `~/.config/loom` is how a
+ * daemon started with either of the first two looked like none, and the
+ * window started a second one.
  */
+function stateDir(): string | null {
+  if (process.env.LOOM_HOME) return process.env.LOOM_HOME;
+  if (process.env.XDG_CONFIG_HOME) return `${process.env.XDG_CONFIG_HOME}/loom`;
+  if (process.env.HOME) return `${process.env.HOME}/.config/loom`;
+  return null;
+}
+
 async function daemonToken(): Promise<string | null> {
-  const home = process.env.HOME;
-  if (!home) return null;
+  const dir = stateDir();
+  if (!dir) return null;
   try {
     const { readFile } = await import("fs/promises");
-    const text = await readFile(`${home}/.config/loom/token`, "utf8");
+    const text = await readFile(`${dir}/token`, "utf8");
     const token = text.trim();
     return token.length > 0 ? token : null;
   } catch {
@@ -86,8 +95,27 @@ async function daemonToken(): Promise<string | null> {
  * is not started again: copying the binary and racing the port is what a
  * probe that only accepts 2xx did.
  */
+/**
+ * The address a running daemon bound, from the file it writes next to its
+ * token. Absent when no daemon has started here, in which case the window
+ * uses [`DEFAULT_PORT`]. A `loom.json` that names another port is not this:
+ * probing the default and starting a second daemon is what that did.
+ */
+export async function boundAddress(): Promise<string | null> {
+  const dir = stateDir();
+  if (!dir) return null;
+  try {
+    const { readFile } = await import("fs/promises");
+    const text = await readFile(`${dir}/listen`, "utf8");
+    const addr = text.trim();
+    return addr.length > 0 ? `http://${addr}` : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureDaemon(): Promise<DaemonStart> {
-  const address = `http://127.0.0.1:${PORT}`;
+  const address = (await boundAddress()) ?? `http://127.0.0.1:${DEFAULT_PORT}`;
   const token = await daemonToken();
   const first = await probe(address, token);
   if (first === "up") return { address, started: false, note: null, token };

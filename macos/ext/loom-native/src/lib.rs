@@ -42,7 +42,7 @@ impl Daemon {
         child
             .arg("serve")
             .arg("--addr")
-            .arg("127.0.0.1:3427")
+            .arg("127.0.0.1:3427") // the window's DEFAULT_PORT; it reads the bound address back from the state directory
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());

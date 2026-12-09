@@ -145,8 +145,8 @@ pub fn read_config() -> Result<Config> {
 
 pub fn write_config(cfg: &Config) -> Result<()> {
     config::save(&config::config_path(), cfg)?;
-    // A running daemon watches the file. Touching it is the signal; the
-    // daemon has no control endpoint, and `loom reload` touches it too.
+    // A running daemon watches the file. Touching it is the signal, and
+    // `loom reload` touches it too. The window's routes are the other way in.
     Ok(())
 }
 
@@ -213,14 +213,17 @@ pub fn transport_of(name: &str) -> Result<Transport> {
     }
 }
 
-/// The URL an agent uses. Local unless the saved host says otherwise.
+/// The address a running daemon bound, or the one `loom.json` names when
+/// no daemon has written one. `serve --addr` and `--lan` override the file,
+/// and a caller that reads only the file connects to a port nothing has open.
+pub fn daemon_addr(cfg: &Config) -> String {
+    config::bound_addr().unwrap_or_else(|| cfg.listen_addr())
+}
+
+/// The URL an agent uses. The running daemon's address when one has
+/// written it, otherwise the one `loom.json` names.
 pub fn mcp_url(cfg: &Config) -> String {
-    let host = if cfg.host == "0.0.0.0" {
-        "127.0.0.1"
-    } else {
-        &cfg.host
-    };
-    format!("http://{host}:{}/mcp", cfg.port)
+    format!("http://{}/mcp", daemon_addr(cfg))
 }
 
 pub fn mcp_entry(cfg: &Config, token: Option<&str>) -> String {

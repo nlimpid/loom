@@ -3,11 +3,14 @@
 //! `a.b` and `a-b` both sanitize to `a-b`, so the second is listed as
 //! `docs__a-b_2`. Calling that name has to reach the backend as `a-b`.
 
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::io::Read;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::json;
+use serde_json::Value;
 
 fn stand_in(seen: Arc<Mutex<Vec<String>>>) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

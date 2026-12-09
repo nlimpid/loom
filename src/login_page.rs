@@ -186,9 +186,20 @@ mod tests {
 
     #[test]
     fn a_signed_in_server_shows_when_the_token_expires() {
-        let html = status_page(&[server("signed-in", Some(1_796_726_400))]);
-        assert!(html.contains("expires 2026-12-08 10:40 UTC"), "{html}");
+        // A day ahead. A fixed date passes the expiry check once that date
+        // is today, and the page then says "expired" instead of "expires".
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 86_400;
+        let html = status_page(&[server("signed-in", Some(at))]);
+        assert!(
+            html.contains(&format!("expires {}", format_unix(at))),
+            "{html}"
+        );
         assert!(html.contains("signed in, 76 tools"), "{html}");
+        assert!(!html.contains("class=\"expired\""), "{html}");
     }
 
     #[test]

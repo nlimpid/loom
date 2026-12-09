@@ -22,14 +22,22 @@ export interface DaemonStart {
   token: string | null;
 }
 
-async function answering(address: string, token: string | null): Promise<boolean> {
+/** What the probe learned. `unauthorized` is a daemon that answered 401. */
+type Probe = "up" | "unauthorized" | "down";
+
+async function probe(address: string, token: string | null): Promise<Probe> {
   try {
     const headers: Record<string, string> = {};
     if (token) headers.authorization = `Bearer ${token}`;
     const res = await fetch(`${address}/api/status`, { headers });
-    return res.ok;
+    if (res.ok) return "up";
+    // A 401 is a daemon. The token this window read is not the one it
+    // holds, which is what `LOOM_HOME` or `XDG_CONFIG_HOME` does: the file
+    // at `~/.config/loom/token` is a different daemon's, or nobody's.
+    if (res.status === 401) return "unauthorized";
+    return "down";
   } catch {
-    return false;
+    return "down";
   }
 }
 
@@ -54,8 +62,10 @@ async function bundledPath(): Promise<string> {
 }
 
 /**
- * Makes sure a daemon is answering. Starts the one the app ships when nothing
- * is, and returns the address the window should use.
+ * The daemon token, read from `~/.config/loom/token`. Every `/api` route
+ * requires it. A daemon started with `LOOM_HOME` or `XDG_CONFIG_HOME`
+ * keeps its token somewhere else, so a 401 from the probe is a daemon
+ * this window cannot authenticate to, not a missing one.
  */
 async function daemonToken(): Promise<string | null> {
   const home = process.env.HOME;
@@ -70,10 +80,28 @@ async function daemonToken(): Promise<string | null> {
   }
 }
 
+/**
+ * Makes sure a daemon is answering, and starts the one the app ships when
+ * nothing is. A 401 is a daemon this window cannot authenticate to, so it
+ * is not started again: copying the binary and racing the port is what a
+ * probe that only accepts 2xx did.
+ */
 export async function ensureDaemon(): Promise<DaemonStart> {
   const address = `http://127.0.0.1:${PORT}`;
   const token = await daemonToken();
-  if (await answering(address, token)) return { address, started: false, note: null, token };
+  const first = await probe(address, token);
+  if (first === "up") return { address, started: false, note: null, token };
+  // Something is already the daemon, and the token in `~/.config/loom` is
+  // not its token. Copying the binary and starting another one would take
+  // the port from it, or fail to and leave two. Stop here.
+  if (first === "unauthorized") {
+    return {
+      address,
+      started: false,
+      note: "a daemon is already running, and this window does not have its token",
+      token,
+    };
+  }
   if (process.platform !== "macos" && process.platform !== "linux") {
     return { address, started: false, note: "this window starts the daemon on macOS", token };
   }
@@ -89,7 +117,18 @@ export async function ensureDaemon(): Promise<DaemonStart> {
     const start = Date.now();
     while (Date.now() - start < 8000) {
       const token = await daemonToken();
-      if (await answering(address, token)) return { address, started: true, note: null, token };
+      const again = await probe(address, token);
+      if (again === "up") return { address, started: true, note: null, token };
+      // The port answered 401 after the start. That is a daemon this
+      // window did not authenticate to, not one to start again.
+      if (again === "unauthorized") {
+        return {
+          address,
+          started: false,
+          note: "a daemon is already running, and this window does not have its token",
+          token,
+        };
+      }
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
     return { address, started: false, note: "the daemon did not answer", token };

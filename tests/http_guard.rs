@@ -3,9 +3,11 @@
 //! records every call it receives, and each refusal is checked against
 //! that record as well as against the status.
 
-use std::io::{Read, Write};
+use std::io::Read;
+use std::io::Write;
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::json;

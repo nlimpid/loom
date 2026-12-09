@@ -1,3 +1,10 @@
+# The guide's formatting: https://github.com/fast/rust-style
+#
+# Every option below is nightly-only, and the pin in rust-toolchain.toml is
+# stable 1.88. CI installs nightly rustfmt and checks with
+# `--config-path rustfmt.toml`; a plain `cargo fmt --check` on 1.88 warns
+# and applies none of these, which is not the check.
+unstable_features = true
 comment_width = 120
 format_code_in_doc_comments = true
 group_imports = "StdExternalCrate"

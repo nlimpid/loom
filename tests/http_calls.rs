@@ -6,11 +6,15 @@
 //! backend while the first is still unanswered, and a POST that never
 //! answers has to stop blocking the ones after it.
 
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::io::Read;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 
-use serde_json::{json, Value};
+use serde_json::json;
+use serde_json::Value;
 
 struct Hit {
     at: Duration,

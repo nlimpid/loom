@@ -21,14 +21,23 @@
 //! Accept on cache, refuse on fresh: a call binds against the cached list,
 //! and a refusal is made only after listing that server again. A list
 //! that fails is a 502, never a call made without a schema. A tool call
-//! is never resent.
+//! is never resent, including after a 401 whose token was refreshed: the
+//! refresh stands, and the caller sees the refusal.
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
+use serde_json::Value;
 
-use crate::commands::{self, Bound, FlagError, Match};
-use crate::config::{self, Config, ServerConfig};
-use crate::pool::{self, ExposedTool, Pool};
+use crate::commands::Bound;
+use crate::commands::FlagError;
+use crate::commands::Match;
+use crate::commands::{self};
+use crate::config::Config;
+use crate::config::ServerConfig;
+use crate::config::{self};
+use crate::pool::ExposedTool;
+use crate::pool::Pool;
+use crate::pool::{self};
 
 #[derive(Debug, Deserialize)]
 struct CallBody {

@@ -4,8 +4,10 @@
 //! `resources/list` and `prompts/list` empty so a client that asks anyway
 //! does not treat the server as broken.
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::json;
+use serde_json::Value;
 
 pub const JSONRPC: &str = "2.0";
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -152,7 +154,8 @@ impl Tool {
     /// without `preserve_order`, so objects serialize with sorted keys and
     /// two schemas that differ only in key order share a key.
     pub fn key(&self) -> String {
-        use sha2::{Digest, Sha256};
+        use sha2::Digest;
+        use sha2::Sha256;
         let canonical = json!([
             self.name,
             self.description,

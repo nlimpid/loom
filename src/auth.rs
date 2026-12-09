@@ -13,14 +13,18 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Context;
+use anyhow::Result;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use sha2::Digest;
+use sha2::Sha256;
 
-use crate::config::{self, Config};
-use crate::store::{RefreshGrant, Store};
+use crate::config::Config;
+use crate::config::{self};
+use crate::store::RefreshGrant;
+use crate::store::Store;
 
 const CLIENT_NAME: &str = "loom";
 
@@ -483,7 +487,8 @@ mod tests {
         status: u16,
         body: &'static str,
     ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
         let hits = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let recorded = hits.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

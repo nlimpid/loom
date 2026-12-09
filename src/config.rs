@@ -6,10 +6,13 @@
 //! CLI writes it, and again on `SIGHUP`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::Context;
+use anyhow::Result;
+use serde::Deserialize;
+use serde::Serialize;
 
 pub const DEFAULT_PORT: u16 = 3427;
 pub const CONFIG_FILE: &str = "loom.json";

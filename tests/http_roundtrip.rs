@@ -4,7 +4,8 @@
 //! `<server>__<tool>` with the backend's own input schema, and tools/call
 //! returns what the backend returned.
 
-use std::io::{Read, Write};
+use std::io::Read;
+use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 

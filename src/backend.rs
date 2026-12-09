@@ -15,21 +15,40 @@
 //! whose fingerprint differs from the one we cached, is reported upward so
 //! every connected client can be told.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicI64;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
+use anyhow::anyhow;
+use anyhow::Context;
+use anyhow::Result;
+use serde_json::json;
+use serde_json::Value;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::process::Child;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
-use crate::config::{ServerConfig, Transport};
-use crate::protocol::{self, Message, RpcError, Tool, ToolList};
+use crate::config::ServerConfig;
+use crate::config::Transport;
+use crate::protocol::Message;
+use crate::protocol::RpcError;
+use crate::protocol::Tool;
+use crate::protocol::ToolList;
+use crate::protocol::{self};
 
 const MAX_TOOL_PAGES: usize = 32;
 
@@ -64,7 +83,8 @@ impl ListedTools {
 }
 
 pub fn fingerprint_of(tools: &[Tool]) -> String {
-    use sha2::{Digest, Sha256};
+    use sha2::Digest;
+    use sha2::Sha256;
     let mut keys: Vec<String> = tools.iter().map(Tool::key).collect();
     keys.sort();
     protocol::hex(&Sha256::digest(keys.join("\n").as_bytes()))

@@ -5,15 +5,22 @@
 //! that server lists again before it is sent. A file written for another
 //! command or URL is ignored: the server behind the name changed.
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use anyhow::Context;
+use anyhow::Result;
+use serde::Deserialize;
+use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::backend::ListedTools;
-use crate::config::{Config, ServerConfig};
+use crate::config::Config;
+use crate::config::ServerConfig;
 use crate::protocol::Tool;
 
 #[derive(Serialize, Deserialize)]

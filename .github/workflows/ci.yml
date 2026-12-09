@@ -24,8 +24,14 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      # The options in rustfmt.toml are nightly-only. Stable rustfmt warns
+      # about each of them and exits 0, so a check on the pinned toolchain
+      # would be checking the default style. Nightly is used for the
+      # formatter only; the build and the tests stay on the pin.
       - name: Format
-        run: cargo fmt --all -- --check
+        run: |
+          rustup toolchain install nightly --component rustfmt --profile minimal
+          cargo +nightly fmt --all -- --check --config-path rustfmt.toml
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test

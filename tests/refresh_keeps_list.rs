@@ -2,8 +2,10 @@
 //! server: the cached list, the list before it, and the saved file stay,
 //! and a schema change that spans the refresh is still announced.
 
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::io::Read;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::json;

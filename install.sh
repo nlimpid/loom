@@ -140,11 +140,17 @@ installed_version() {
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-get() { curl -fsSL "$@" 2>/dev/null; }
+# curl's own error has to reach the caller. Swallowing it made a network
+# failure look like a release with no manifest, and that fell through to
+# v0.0.1.
+get() { curl -fsSL "$@"; }
 
 # v0.0.1 predates the manifest. The zip published with that release.
 legacy_sum=1f8093b7580fcb8a49b2367205d1ed20cb618618354094da1f592048cbdba7ae
 
+# 0 the manifest was fetched, 1 the release has none (a 404), 2 the fetch
+# failed for some other reason. A network failure is not a missing
+# manifest: treating it as one installed v0.0.1.
 manifest_of() {
   tag=$1
   if [ "$tag" = latest ]; then
@@ -152,10 +158,15 @@ manifest_of() {
   else
     url="https://github.com/$repository/releases/download/v${tag#v}/latest.json"
   fi
-  if get -o "$tmp/latest.json" "$url"; then
+  err=$tmp/manifest.err
+  if curl -fsSL -o "$tmp/latest.json" "$url" 2>"$err"; then
     return 0
   fi
-  return 1
+  if grep -q '(22)' "$err"; then
+    return 1
+  fi
+  cat "$err" >&2
+  return 2
 }
 
 # Pull one string field out of the one-line, or pretty, manifest. python is
@@ -201,7 +212,12 @@ asset_sum=
 asset_file=
 legacy=
 
-if manifest_of "$tag"; then
+manifest_status=0
+manifest_of "$tag" || manifest_status=$?
+if [ "$manifest_status" -eq 2 ]; then
+  die "could not download the release manifest; the network failed, so nothing was installed"
+fi
+if [ "$manifest_status" -eq 0 ]; then
   version=$(json_get "$tmp/latest.json" version)
   [ -n "$version" ] || die "latest.json has no version"
   asset_url=$(json_get "$tmp/latest.json" "platforms.$platform.url")
@@ -213,9 +229,10 @@ if manifest_of "$tag"; then
   esac
   asset_file=${asset_url##*/}
 else
-  # No manifest yet. Only v0.0.1 was published that way, and only for the
-  # Apple silicon Mac the release was built on.
-  [ "$tag" = latest ] || [ "$tag" = v0.0.1 ] || die "release $tag has no latest.json"
+  # The release answered 404. Only v0.0.1 was published without a manifest,
+  # and only for the Apple silicon Mac that release was built on. A newer
+  # tag, or `latest` once a manifest exists, does not fall back to it.
+  [ "$tag" = v0.0.1 ] || die "release $tag has no latest.json"
   [ "$platform" = macos-aarch64 ] || die "v0.0.1 was built for Apple silicon only; a later release carries $platform"
   version=0.0.1
   asset_file=loom-0.0.1-macos.zip

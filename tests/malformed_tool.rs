@@ -1,11 +1,14 @@
 //! One tool without a name does not empty the server's list, and the
 //! previous list stays on disk.
 
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::io::Read;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::json;
+use serde_json::Value;
 
 /// `tools/list` returns `tools`, which the test replaces after the first
 /// good list. The standing GET is a 405.

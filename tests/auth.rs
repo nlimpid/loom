@@ -19,7 +19,9 @@
 
 use std::io::Write;
 
-use loom::config::{Config, ServerConfig, Transport};
+use loom::config::Config;
+use loom::config::ServerConfig;
+use loom::config::Transport;
 
 const GITHUB: &str = "https://api.githubcopilot.com/mcp/";
 const LINEAR: &str = "https://mcp.linear.app/mcp";

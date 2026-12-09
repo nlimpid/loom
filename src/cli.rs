@@ -7,10 +7,16 @@
 
 use std::path::PathBuf;
 
-use anyhow::{anyhow, Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::anyhow;
+use anyhow::Context;
+use anyhow::Result;
+use clap::Parser;
+use clap::Subcommand;
 
-use crate::config::{self, Config, ServerConfig, Transport};
+use crate::config::Config;
+use crate::config::ServerConfig;
+use crate::config::Transport;
+use crate::config::{self};
 
 #[derive(Parser)]
 #[command(
@@ -55,7 +61,8 @@ pub enum Command {
         #[arg(long)]
         lan: bool,
     },
-    /// Call one tool: `loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool> [flags]`.
+    /// Call one tool: `loom call [--json OBJ|@FILE|-] [--output text|json] <server> <tool>
+    /// [flags]`.
     ///
     /// The daemon reads the flags against the tool's schema as it is now;
     /// `loom call <server> <tool> --help` prints that schema. loom's own

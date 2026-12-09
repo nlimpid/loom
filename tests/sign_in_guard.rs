@@ -3,7 +3,8 @@
 //! user's calls with that account's token. Its own test binary, because it
 //! sets `PUBLIC_URL` and `LOOM_HOME` for the whole process.
 
-use std::io::{Read, Write};
+use std::io::Read;
+use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 

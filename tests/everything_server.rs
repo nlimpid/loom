@@ -19,7 +19,8 @@
 //! Without it the test is skipped, so `cargo test` still passes on a
 //! machine that has never talked to npm.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -65,7 +66,8 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 fn config_for(node: &Path, entry: &Path) -> loom::config::Config {
-    use loom::config::{Config, ServerConfig};
+    use loom::config::Config;
+    use loom::config::ServerConfig;
     let mut server = ServerConfig::blank();
     server.name = "everything".into();
     server.command = Some(node.display().to_string());

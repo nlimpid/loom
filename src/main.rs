@@ -10,20 +10,21 @@
 
 mod cli;
 
-use loom::config;
-use loom::pool;
-use loom::server;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-
-use crate::cli::{Cli, Command, ServerCmd};
+use loom::config;
 use loom::config::ServerConfig;
+use loom::pool;
+use loom::server;
 use loom::store::Store;
+
+use crate::cli::Cli;
+use crate::cli::Command;
+use crate::cli::ServerCmd;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -424,7 +425,8 @@ fn post_json(
     body: &serde_json::Value,
     timeout: Duration,
 ) -> Result<(u16, serde_json::Value)> {
-    use std::io::{Read, Write};
+    use std::io::Read;
+    use std::io::Write;
     let mut stream = std::net::TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(timeout))?;
     let bytes = serde_json::to_vec(body)?;
@@ -547,8 +549,9 @@ fn listen_of(cfg: &config::Config) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use loom::config::Config;
+
+    use super::*;
 
     #[test]
     fn loom_options_after_the_tool_name_belong_to_the_tool() {

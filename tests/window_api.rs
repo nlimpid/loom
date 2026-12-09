@@ -3,10 +3,12 @@
 //! The window lists, adds, enables and removes servers. A request without
 //! the daemon token is refused, on these routes and on `/api/call`.
 
-use std::io::{Read, Write};
+use std::io::Read;
+use std::io::Write;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::json;
+use serde_json::Value;
 
 fn serve(dir: &std::path::Path) -> (String, String, std::process::Child) {
     let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

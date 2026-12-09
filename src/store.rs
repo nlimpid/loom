@@ -9,13 +9,18 @@
 //! the header the pool sends. The database has it so a status read does not
 //! depend on parsing the config. Neither file leaves the state directory.
 
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use anyhow::Context;
+use anyhow::Result;
+use rusqlite::params;
+use rusqlite::Connection;
 
-use crate::config::{self, Config};
+use crate::config::Config;
+use crate::config::{self};
 
 pub fn db_path() -> PathBuf {
     config::state_dir().join("loom.db")
@@ -182,17 +187,24 @@ impl Store {
         Ok(())
     }
 
-    /// The client id, and the redirect it was registered with. A client is
-    /// only valid for the redirect it named at registration, so a login
-    /// whose callback moved has to register again.
+    /// The client id, and the redirect it was registered with. `None` when
+    /// this server has no row yet, or was added and has not registered: that
+    /// row's `client_id` is NULL, which is not a client. A client is only
+    /// valid for the redirect it named at registration, so a login whose
+    /// callback moved has to register again.
     pub fn client(&self, name: &str) -> Result<Option<(String, Option<String>)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT client_id, redirect FROM servers WHERE name = ?1")?;
         let mut rows = stmt.query(params![name])?;
-        match rows.next()? {
-            Some(row) => Ok(Some((row.get(0)?, row.get(1)?))),
-            None => Ok(None),
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let client_id: Option<String> = row.get(0)?;
+        let redirect: Option<String> = row.get(1)?;
+        match client_id {
+            Some(id) if !id.is_empty() => Ok(Some((id, redirect))),
+            _ => Ok(None),
         }
     }
 
@@ -351,6 +363,33 @@ mod tests {
         assert_eq!(
             Store::configured_bearer(&cfg, "linear").as_deref(),
             Some("access-1")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `added` writes the row `add-url` leaves, and that row has no client.
+    /// Reading it as a `String` is the error that stopped `/login/<name>`.
+    #[test]
+    fn a_server_that_was_only_added_has_no_client() {
+        let dir = std::env::temp_dir().join(format!("loom-store-added-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("loom.db")).unwrap();
+        store.added("linear", "http://127.0.0.1:9/mcp").unwrap();
+
+        assert_eq!(store.client("linear").unwrap(), None);
+        assert_eq!(store.client("missing").unwrap(), None);
+
+        store
+            .pending("linear", "client-1", "http://127.0.0.1:9/callback")
+            .unwrap();
+        assert_eq!(
+            store.client("linear").unwrap(),
+            Some((
+                "client-1".into(),
+                Some("http://127.0.0.1:9/callback".into())
+            ))
         );
 
         let _ = std::fs::remove_dir_all(&dir);

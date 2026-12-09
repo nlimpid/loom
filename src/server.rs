@@ -12,22 +12,35 @@
 //! only refreshes tools when the server says it can still does.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use serde_json::json;
+use serde_json::Value;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::sync::broadcast;
+use tokio::sync::mpsc;
+use tokio::sync::Mutex;
 
 use crate::auth::LoginFlow;
 use crate::config;
 use crate::control;
 use crate::login_page;
-use crate::pool::{self, Pool, SchemaNotice};
-use crate::protocol::{self, Message, RpcError};
-use crate::store::{self, Store};
+use crate::pool::Pool;
+use crate::pool::SchemaNotice;
+use crate::pool::{self};
+use crate::protocol::Message;
+use crate::protocol::RpcError;
+use crate::protocol::{self};
+use crate::store::Store;
+use crate::store::{self};
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -50,7 +63,10 @@ struct Session {
     /// Outbound notifications (schema changes) for this session.
     tx: mpsc::Sender<Value>,
     initialized: bool,
-    /// The last request. A session that only POSTed has a drain task, and
+    /// The last request that used this session. A `tools/list` or
+    /// `tools/call` counts: a client that is still calling is not quiet,
+    /// and dropping it mid-use is what a TTL that only moves on
+    /// `initialize` did. A session that only POSTed has a drain task, and
     /// nothing else removes it, so one that has been quiet is dropped.
     seen: Instant,
 }
@@ -85,6 +101,13 @@ pub struct Front {
     /// requires `Authorization: Bearer <token>`, and the Host check is off
     /// because LAN clients name the machine by its own address.
     lan: bool,
+}
+
+/// Whether `id` is still a session. A response header carrying the id the
+/// client sent does not say this: the id is echoed either way. A free
+/// function because a method on [`Front`] is hidden behind `Arc`.
+pub async fn session_live(front: &Front, id: &str) -> bool {
+    front.sessions.lock().await.contains_key(id)
 }
 
 impl Front {
@@ -427,6 +450,11 @@ impl Front {
         }
         let id = msg.id.clone().unwrap_or(Value::Null);
         let method = msg.method.clone().unwrap_or_default();
+        // Any request on this session is use. `initialize` and
+        // `notifications/initialized` already move the clock through
+        // `mark_initialized`; a list or a call has to as well, or an
+        // active session expires at the same TTL as one that went quiet.
+        self.touch_session(&session_id).await;
         let result = self.handle(&session_id, &method, msg.params.clone()).await;
         let payload = match result {
             Ok(v) => protocol::ok(id, v),
@@ -438,7 +466,7 @@ impl Front {
         write_json(writer, 200, &session_id, &payload).await
     }
 
-    /// Drop sessions that have not been used within [`SESSION_TTL`]. A
+    /// Drop sessions that have not been used within [`session_ttl`]. A
     /// client that comes back without one is given a new session, which is
     /// what a POST without `mcp-session-id` already does.
     async fn sweep_sessions(&self) {
@@ -451,6 +479,16 @@ impl Front {
     fn new_session(&self) -> (String, bool) {
         let n = self.next_session.fetch_add(1, Ordering::Relaxed);
         (format!("loom-{n}"), true)
+    }
+
+    /// Move the session's clock. A session the sweep already dropped is
+    /// left dropped: the response still carries the id the client sent,
+    /// and its next request without one is a new session.
+    async fn touch_session(&self, id: &str) {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(id) {
+            session.seen = Instant::now();
+        }
     }
 
     async fn mark_initialized(&self, id: &str) {
@@ -641,13 +679,13 @@ fn decode(s: &str) -> String {
 /// Who may talk to `/mcp`. A `tools/call` can run anything a backend can,
 /// so a web page must not be able to send one:
 ///
-/// - an `Origin` that is not loopback (or the `PUBLIC_URL` origin) is a
-///   browser on someone else's page: 403, as the MCP transport requires;
-/// - a `Host` that is not this port on loopback is a rebound DNS name: 403.
-///   Off with `--lan`, where clients use the machine's own address;
+/// - an `Origin` that is not loopback (or the `PUBLIC_URL` origin) is a browser on someone else's
+///   page: 403, as the MCP transport requires;
+/// - a `Host` that is not this port on loopback is a rebound DNS name: 403. Off with `--lan`, where
+///   clients use the machine's own address;
 /// - with `--lan`, a request without `Authorization: Bearer <token>`: 401;
-/// - a POST that is not `application/json` is a form or `text/plain` post,
-///   which a browser sends cross-site without asking: 415.
+/// - a POST that is not `application/json` is a form or `text/plain` post, which a browser sends
+///   cross-site without asking: 415.
 fn guard(
     method: &str,
     headers: &HashMap<String, String>,
@@ -707,8 +745,8 @@ fn guard(
 /// wrong account.
 ///
 /// - Without `PUBLIC_URL`, only a loopback peer: 403 otherwise.
-/// - With `PUBLIC_URL` the portal forwards from loopback, so the peer says
-///   nothing; the token is required, as `?token=` or the cookie that sets: 401.
+/// - With `PUBLIC_URL` the portal forwards from loopback, so the peer says nothing; the token is
+///   required, as `?token=` or the cookie that sets: 401.
 ///
 /// `Ok(true)` means the token came in the query and should become a cookie.
 fn page_guard(
@@ -840,6 +878,7 @@ pub async fn serve_stdio(pool: Arc<Pool>) -> anyhow::Result<()> {
                 }
                 let id = msg.id.clone().unwrap_or(Value::Null);
                 let method = msg.method.clone().unwrap_or_default();
+                front.touch_session(&session).await;
                 let payload = match front.handle(&session, &method, msg.params).await {
                     Ok(v) => protocol::ok(id, v),
                     Err(e) => protocol::err(id, e),

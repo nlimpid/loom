@@ -15,4 +15,7 @@ pub mod schema_diff;
 pub mod server;
 pub mod store;
 
-pub use pool::{test_config, ExposedTool, Pool, SchemaNotice};
+pub use pool::test_config;
+pub use pool::ExposedTool;
+pub use pool::Pool;
+pub use pool::SchemaNotice;

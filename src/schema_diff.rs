@@ -10,10 +10,12 @@
 //! time; `help_text` marks what `diff` reports as added; the pool's
 //! rejected-call note carries `diff` as `_meta["loom/schema"]`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Map;
+use serde_json::Value;
 
 use crate::commands;
 use crate::protocol::Tool;
@@ -177,9 +179,11 @@ pub fn clock(at: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
     use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
 
     fn tool(schema: Value) -> Tool {
         serde_json::from_value(json!({ "name": "search", "inputSchema": schema })).unwrap()

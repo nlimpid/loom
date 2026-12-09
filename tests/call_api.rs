@@ -4,9 +4,11 @@
 //! test can see which servers started and how often a list or call was
 //! sent.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
-use serde_json::{json, Value};
+use serde_json::json;
+use serde_json::Value;
 
 const FAKE: &str = r#"
 import json, os, sys

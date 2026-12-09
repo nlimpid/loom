@@ -19,8 +19,10 @@ pub struct Daemon;
 #[module]
 impl Daemon {
     /// Copies the bundled binary to `~/.local/bin/loom`, marks it executable,
-    /// and starts `loom serve` unless something is already the command.
-    /// Returns the path of the command, or the reason it could not start.
+    /// and starts `loom serve`. The caller has already probed the port: a
+    /// daemon that answered, including with 401, is not started again, and
+    /// this is not called. Returns the path of the command, or the reason
+    /// it could not start.
     pub fn start(hint: String) -> Result<String, String> {
         let bundled = find_bundled(&hint)?;
         let home = std::env::var("HOME").map_err(|_| "no home directory".to_string())?;

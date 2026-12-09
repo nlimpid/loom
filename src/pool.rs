@@ -18,22 +18,42 @@
 //! (`internal/library/mcp_hub.go`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::sync::Weak;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
 
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use anyhow::anyhow;
+use anyhow::Context;
+use anyhow::Result;
+use serde_json::json;
+use serde_json::Value;
+use tokio::sync::broadcast;
+use tokio::sync::mpsc;
+use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
 use crate::auth;
-use crate::backend::{next_generation, Connection, HttpRefusal, ListedTools, SchemaEvent};
-use crate::config::{self, Config, ServerConfig};
-use crate::names::{self, SEP};
-use crate::protocol::{self, RpcError, Tool};
+use crate::backend::next_generation;
+use crate::backend::Connection;
+use crate::backend::HttpRefusal;
+use crate::backend::ListedTools;
+use crate::backend::SchemaEvent;
+use crate::config::Config;
+use crate::config::ServerConfig;
+use crate::config::{self};
+use crate::names::SEP;
+use crate::names::{self};
+use crate::protocol::RpcError;
+use crate::protocol::Tool;
+use crate::protocol::{self};
 use crate::saved;
 use crate::schema_diff;
-use crate::store::{self, RefreshGrant, Store};
+use crate::store::RefreshGrant;
+use crate::store::Store;
+use crate::store::{self};
 
 /// Notices a slow client can miss before it has to list again. Missing one
 /// is safe: the next `tools/list` is current, and `tools/call` does not
@@ -607,8 +627,12 @@ impl Pool {
     /// [`Self::relist`] counted as work in flight, so the idle sweep does
     /// not stop the connection mid-list.
     async fn relist_held(&self, name: &str, after: Option<Instant>) -> Result<Listed> {
-        self.with_server(name, |_, _| async move { self.relist(name, after).await })
-            .await
+        self.with_server(
+            name,
+            true,
+            |_, _| async move { self.relist(name, after).await },
+        )
+        .await
     }
 
     /// Ask the backend for its tools, one re-list at a time per server. A
@@ -793,7 +817,7 @@ impl Pool {
             .resolve(router_name)
             .await
             .ok_or_else(|| anyhow!("unknown tool {router_name}: no enabled server lists it"))?;
-        self.with_server(&server, |_, timeout| {
+        self.with_server_once(&server, |_, timeout| {
             let (server, tool, arguments) = (server.clone(), tool.clone(), arguments.clone());
             async move { self.call_checked(&server, &tool, arguments, timeout).await }
         })
@@ -880,16 +904,38 @@ impl Pool {
     /// Call `tool` on `server`, by its backend name. No router-name lookup,
     /// so a server named `a__b` is never confused with `a`. An `Err` is a
     /// transport failure; a tool that failed is an `Ok` with `isError`,
-    /// carrying `_meta["loom/schema"]` when the schema moved. Never resent.
+    /// carrying `_meta["loom/schema"]` when the schema moved.
+    ///
+    /// The call itself is never sent again. A 401 whose challenge says the
+    /// token expired is refreshed, and the caller gets that refusal: a tool
+    /// call can have run on the backend before the 401 came back, and
+    /// sending it a second time would run it twice. A list is not a call,
+    /// and [`Self::with_server`] does retry one.
     pub async fn call_on(&self, server: &str, tool: &str, arguments: Value) -> Result<Value> {
-        self.with_server(server, |_, timeout| {
+        self.with_server_once(server, |_, timeout| {
             let arguments = arguments.clone();
             async move { self.call_checked(server, tool, arguments, timeout).await }
         })
         .await
     }
 
-    async fn with_server<F, Fut, T>(&self, name: &str, mut f: F) -> Result<T>
+    /// Run `f` while this server counts as busy, and do not run it again.
+    /// A stale token is still refreshed, so the next caller dials with the
+    /// new bearer; this one returns the refusal. `f` is not called twice;
+    /// the bound is `FnMut` because that is what [`Self::with_server`] takes.
+    async fn with_server_once<F, Fut, T>(&self, name: &str, f: F) -> Result<T>
+    where
+        F: FnMut(Arc<Connection>, Duration) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.with_server(name, false, f).await
+    }
+
+    /// Run `f` while this server counts as busy. When `retry` is set and
+    /// the attempt comes back as an expired token, refresh and run `f`
+    /// once more on the new connection. A tool call passes `false`: the
+    /// call may already have run.
+    async fn with_server<F, Fut, T>(&self, name: &str, retry: bool, mut f: F) -> Result<T>
     where
         F: FnMut(Arc<Connection>, Duration) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -906,7 +952,9 @@ impl Pool {
             let conn = self.connect(name).await?;
             match f(conn, timeout).await {
                 Err(e) if stale_token(&e) => {
-                    if self.refresh_after_rejection(name).await.is_err() {
+                    // Refresh either way. A list is asked again on the new
+                    // bearer; a call is not, because it may already have run.
+                    if self.refresh_after_rejection(name).await.is_err() || !retry {
                         return Err(e);
                     }
                     let conn = self.connect(name).await?;

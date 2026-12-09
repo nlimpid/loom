@@ -223,7 +223,10 @@ impl Front {
                 break;
             }
             buf.extend_from_slice(&tmp[..n]);
-            if buf.len() > MAX_BODY + 64 * 1024 {
+            // The limit is the body. Headers sit in front of it, and a
+            // request whose body is within the limit must not be refused
+            // because its headers pushed the buffer over.
+            if content_length(&headers_so_far(&buf)) > MAX_BODY {
                 let _ = write_response(&mut writer, 413, &[], b"body too large").await;
                 break;
             }
@@ -948,6 +951,24 @@ fn parse_request(head: &str) -> (String, String, HashMap<String, String>) {
         }
     }
     (method, path, headers)
+}
+
+/// The headers read so far, which is the whole request until the blank
+/// line and the lines before it after that. Used to refuse a body over
+/// the limit before the rest of it is read.
+fn headers_so_far(buf: &[u8]) -> HashMap<String, String> {
+    let head = match find_header_end(buf) {
+        Some(end) => &buf[..end],
+        None => buf,
+    };
+    let text = String::from_utf8_lossy(head);
+    let mut headers = HashMap::new();
+    for line in text.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    headers
 }
 
 fn content_length(headers: &HashMap<String, String>) -> usize {

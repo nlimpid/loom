@@ -893,6 +893,11 @@ async fn finish_http(
 pub struct HttpRefusal {
     pub status: u16,
     pub message: String,
+    /// The `www-authenticate` challenge, when the server sent one. The
+    /// refresh decision reads this rather than the message: the message
+    /// wraps the challenge in parentheses, and a body that happens to
+    /// contain one would read as a challenge.
+    pub challenge: Option<String>,
 }
 
 impl std::fmt::Display for HttpRefusal {
@@ -917,7 +922,12 @@ fn refused(status: u16, resp_headers: &HashMap<String, String>, resp_body: &[u8]
     } else {
         format!("HTTP {status}: {text} ({challenge})")
     };
-    anyhow!(HttpRefusal { status, message })
+    let challenge = (!challenge.is_empty()).then(|| challenge.to_string());
+    anyhow!(HttpRefusal {
+        status,
+        message,
+        challenge
+    })
 }
 
 /// One server-sent event. `event` is empty when the server named none,

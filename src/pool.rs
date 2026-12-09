@@ -1083,7 +1083,9 @@ fn same_backend(a: &ServerConfig, b: &ServerConfig) -> bool {
 /// A 401 that is about the token, not about a missing header. The
 /// challenge Linear sends for an expired bearer carries `invalid_token`;
 /// a server that only says 401 is treated the same, because that is all
-/// some of them say. A 401 whose challenge names a header is not one of these.
+/// some of them say. A 401 whose challenge names a header is not one of
+/// these. The challenge is its own field: the message wraps it in
+/// parentheses, and a body that contains one is not a challenge.
 fn stale_token(err: &anyhow::Error) -> bool {
     let Some(refusal) = err.downcast_ref::<HttpRefusal>() else {
         return false;
@@ -1091,7 +1093,10 @@ fn stale_token(err: &anyhow::Error) -> bool {
     if refusal.status != 401 {
         return false;
     }
-    refusal.message.contains("invalid_token") || !refusal.message.contains('(')
+    match refusal.challenge.as_deref() {
+        Some(challenge) => challenge.contains("invalid_token"),
+        None => true,
+    }
 }
 
 /// The backend refused the call: a JSON-RPC invalid params or unknown
@@ -1201,5 +1206,37 @@ pub fn test_config(program: &std::path::Path) -> Config {
     Config {
         servers: vec![server],
         ..Config::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(body: &str, challenge: Option<&str>) -> anyhow::Error {
+        let message = match challenge {
+            Some(challenge) => format!("HTTP 401: {body} ({challenge})"),
+            None => format!("HTTP 401: {body}"),
+        };
+        anyhow!(HttpRefusal {
+            status: 401,
+            message,
+            challenge: challenge.map(str::to_string),
+        })
+    }
+
+    /// A body that contains parentheses is not a challenge. Reading the
+    /// message treated it as one, and a token that had expired was not refreshed.
+    #[test]
+    fn a_body_with_parentheses_is_still_an_expired_token() {
+        let err = refusal("the token expired (see docs)", None);
+        assert!(stale_token(&err), "{}", err);
+        let named = refusal("no", Some("Bearer realm=\"mcp\""));
+        assert!(
+            !stale_token(&named),
+            "a challenge that names a header: {named}"
+        );
+        let expired = refusal("no", Some("Bearer error=\"invalid_token\""));
+        assert!(stale_token(&expired), "{expired}");
     }
 }

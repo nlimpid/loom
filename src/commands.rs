@@ -206,7 +206,7 @@ pub fn bind(
                     .strip_prefix("no-")
                     .filter(|_| inline.is_none())
                     .and_then(|rest| match match_name(rest, names.iter().copied()) {
-                        Match::Found(p) if type_of(&props[p]) == Some("boolean") => Some(p),
+                        Match::Found(p) if scalar_type(&props[p]) == Some("boolean") => Some(p),
                         _ => None,
                     });
                 if let Some(p) = negated {
@@ -293,7 +293,20 @@ pub fn bind(
                         slot.as_array_mut().unwrap().push(item);
                         continue;
                     }
-                    _ => json_or_string(&raw),
+                    // An item that is an object, or an array that names no
+                    // item type, is one JSON value. Repeating the flag
+                    // appends those too; the last one used to replace the rest.
+                    _ => {
+                        let item = json_or_string(&raw);
+                        let slot = args
+                            .entry(prop.to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if !slot.is_array() {
+                            *slot = Value::Array(Vec::new());
+                        }
+                        slot.as_array_mut().unwrap().push(item);
+                        continue;
+                    }
                 }
             }
             Some(kind @ ("string" | "integer" | "number")) => {
@@ -459,10 +472,6 @@ fn required(schema: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn type_of(spec: &Value) -> Option<&str> {
-    spec.get("type").and_then(|t| t.as_str())
-}
-
 /// `"string"`, or `["string", "null"]` read as `"string"`. Any other union
 /// is no single type.
 fn scalar_type(spec: &Value) -> Option<&str> {
@@ -596,6 +605,22 @@ mod tests {
                 "required": ["title"]
             }),
         )
+    }
+
+    /// `--x` accepts `["boolean", "null"]`. `--no-x` used to read only a
+    /// string type, so the same property was a flag one way and not the other.
+    #[test]
+    fn no_x_is_false_for_a_nullable_boolean() {
+        let tool = tool(
+            "create_issue",
+            json!({
+                "type": "object",
+                "properties": {"draft": {"type": ["boolean", "null"]}},
+                "additionalProperties": false
+            }),
+        );
+        let bound = bind(&tool, &words(&["--no-draft"]), None, None).unwrap();
+        assert_eq!(call(bound)["draft"], json!(false));
     }
 
     #[test]

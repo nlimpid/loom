@@ -173,6 +173,7 @@ async fn a_rejected_token_is_refreshed_and_the_list_succeeds() {
         .signed_in(
             &dir.join("loom.json"),
             "linear",
+            cfg.servers[0].url.as_deref().unwrap(),
             "stale",
             Some("refresh-1"),
             Some("read"),
@@ -236,6 +237,7 @@ async fn a_rejected_call_is_refreshed_and_not_sent_again() {
         .signed_in(
             &dir.join("loom.json"),
             "linear",
+            cfg.servers[0].url.as_deref().unwrap(),
             "stale",
             Some("refresh-1"),
             Some("read"),

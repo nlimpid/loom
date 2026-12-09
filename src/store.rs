@@ -112,13 +112,19 @@ impl Store {
         Ok(())
     }
 
-    /// The browser step has started. The previous token, if any, stays until
+    /// The browser step has started. Inserts the row when the window added
+    /// the server and nothing wrote one, and keeps the previous token until
     /// the callback lands, so a second click does not sign the server out.
-    pub fn pending(&self, name: &str, client_id: &str, redirect: &str) -> Result<()> {
+    /// A plain update would match no row and the login would have nowhere
+    /// to land.
+    pub fn pending(&self, name: &str, url: &str, client_id: &str, redirect: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE servers SET auth = 'pending', client_id = ?2, redirect = ?3, error = NULL, updated_at = ?4
-             WHERE name = ?1",
-            params![name, client_id, redirect, now()],
+            "INSERT INTO servers (name, url, auth, client_id, redirect, updated_at)
+             VALUES (?1, ?2, 'pending', ?3, ?4, ?5)
+             ON CONFLICT(name) DO UPDATE SET
+                url = excluded.url, auth = 'pending', client_id = excluded.client_id,
+                redirect = excluded.redirect, error = NULL, updated_at = excluded.updated_at",
+            params![name, url, client_id, redirect, now()],
         )?;
         Ok(())
     }
@@ -130,6 +136,7 @@ impl Store {
         &self,
         cfg_path: &Path,
         name: &str,
+        url: &str,
         access_token: &str,
         refresh_token: Option<&str>,
         scope: Option<&str>,
@@ -139,17 +146,26 @@ impl Store {
         client_id: Option<&str>,
     ) -> Result<()> {
         let at = now();
-        // The database first. A refresh rotates the token, and writing
-        // loom.json before this would leave the new bearer in the file and
-        // the old refresh token in the database when the write fails.
+        // The database first, and the row is created when the window added
+        // the server and nothing wrote one. A refresh rotates the token,
+        // and writing loom.json before this would leave the new bearer in
+        // the file and the old refresh token in the database when the
+        // write fails. An update that matches no row would do the same:
+        // the bearer lands, and the refresh token does not.
         self.conn.execute(
-            "UPDATE servers
-             SET auth = 'signed-in', access_token = ?2, refresh_token = ?3, scope = ?4,
-                 tools = ?5, error = NULL, signed_in_at = ?6, updated_at = ?6, expires_at = ?7,
-                 token_endpoint = ?8, client_id = COALESCE(NULLIF(client_id, ''), ?9)
-             WHERE name = ?1",
+            "INSERT INTO servers (name, url, auth, access_token, refresh_token, scope, tools,
+                 signed_in_at, updated_at, expires_at, token_endpoint, client_id)
+             VALUES (?1, ?2, 'signed-in', ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10)
+             ON CONFLICT(name) DO UPDATE SET
+                 url = excluded.url, auth = 'signed-in', access_token = excluded.access_token,
+                 refresh_token = excluded.refresh_token, scope = excluded.scope,
+                 tools = excluded.tools, error = NULL, signed_in_at = excluded.signed_in_at,
+                 updated_at = excluded.updated_at, expires_at = excluded.expires_at,
+                 token_endpoint = excluded.token_endpoint,
+                 client_id = COALESCE(NULLIF(servers.client_id, ''), excluded.client_id)",
             params![
                 name,
+                url,
                 access_token,
                 refresh_token,
                 scope,
@@ -173,10 +189,16 @@ impl Store {
         Ok(())
     }
 
-    pub fn failed(&self, name: &str, error: &str) -> Result<()> {
+    /// The login failed. Inserts the row when none exists, so a failure of
+    /// a server the window added is recorded rather than dropped.
+    pub fn failed(&self, name: &str, url: &str, error: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE servers SET auth = 'failed', error = ?2, updated_at = ?3 WHERE name = ?1",
-            params![name, error, now()],
+            "INSERT INTO servers (name, url, auth, error, updated_at)
+             VALUES (?1, ?2, 'failed', ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                url = excluded.url, auth = 'failed', error = excluded.error,
+                updated_at = excluded.updated_at",
+            params![name, url, error, now()],
         )?;
         Ok(())
     }
@@ -332,7 +354,12 @@ mod tests {
 
         assert_eq!(store.status("linear").unwrap().unwrap().auth, "needed");
         store
-            .pending("linear", "client-1", "http://127.0.0.1:9/callback")
+            .pending(
+                "linear",
+                "http://127.0.0.1:9/mcp",
+                "client-1",
+                "http://127.0.0.1:9/callback",
+            )
             .unwrap();
         assert_eq!(store.status("linear").unwrap().unwrap().auth, "pending");
 
@@ -340,6 +367,7 @@ mod tests {
             .signed_in(
                 &cfg_path,
                 "linear",
+                "http://127.0.0.1:9/mcp",
                 "access-1",
                 Some("refresh-1"),
                 Some("read"),
@@ -382,7 +410,12 @@ mod tests {
         assert_eq!(store.client("missing").unwrap(), None);
 
         store
-            .pending("linear", "client-1", "http://127.0.0.1:9/callback")
+            .pending(
+                "linear",
+                "http://127.0.0.1:9/mcp",
+                "client-1",
+                "http://127.0.0.1:9/callback",
+            )
             .unwrap();
         assert_eq!(
             store.client("linear").unwrap(),

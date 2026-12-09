@@ -39,6 +39,7 @@ use crate::pool::{self};
 use crate::protocol::Message;
 use crate::protocol::RpcError;
 use crate::protocol::{self};
+use crate::store::ServerStatus;
 use crate::store::Store;
 use crate::store::{self};
 
@@ -601,10 +602,35 @@ impl Front {
             }
         };
         if path == "/" {
-            return match store.statuses() {
-                Ok(servers) => login_page::status_page(&servers),
-                Err(e) => login_page::error_page(&e.to_string()),
+            // The page lists the servers in loom.json. The database is the
+            // login state of each, not a second list: a server the window
+            // added has no row yet, and one that was removed must not stay
+            // on the page because its row does.
+            let cfg = match config::load(self.pool.config_path()) {
+                Ok(cfg) => cfg,
+                Err(e) => return login_page::error_page(&e.to_string()),
             };
+            let mut rows = Vec::new();
+            for server in cfg.servers.iter().filter(|s| s.url.is_some()) {
+                let mut row = store
+                    .status(&server.name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(ServerStatus {
+                        name: server.name.clone(),
+                        url: String::new(),
+                        auth: "needed".into(),
+                        scope: None,
+                        tools: None,
+                        error: None,
+                        signed_in_at: None,
+                        expires_at: None,
+                    });
+                row.name = server.name.clone();
+                row.url = server.url.clone().unwrap_or_default();
+                rows.push(row);
+            }
+            return login_page::status_page(&rows);
         }
         if let Some(name) = path.strip_prefix("/login/") {
             let flow = match &self.login {

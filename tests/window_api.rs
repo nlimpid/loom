@@ -137,3 +137,69 @@ fn the_window_routes_need_the_token_and_edit_the_servers() {
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The sign-in page lists the servers in loom.json. One the window added
+/// has no database row until now, so the page used to leave it out, and
+/// one the window removed stayed because its row did.
+#[test]
+fn a_server_the_window_added_is_on_the_sign_in_page() {
+    let dir = std::env::temp_dir().join(format!("loom-window-login-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (addr, token, mut child) = serve(&dir);
+
+    let add = serde_json::to_vec(&json!({
+        "name": "viawindow",
+        "url": "https://example.test/mcp"
+    }))
+    .unwrap();
+    let (status, body) = request(&addr, "POST", "/api/servers", Some(&token), Some(&add));
+    assert_eq!(status, 200, "{body}");
+
+    let (status, page) = sign_in_page(&addr, "/");
+    assert_eq!(status, 200, "{page}");
+    assert!(
+        page.contains("viawindow"),
+        "a server the window added is not on the sign-in page: {page}"
+    );
+    assert!(
+        page.contains("https://example.test/mcp"),
+        "the page did not name the server's url: {page}"
+    );
+
+    let (status, _) = request(
+        &addr,
+        "DELETE",
+        "/api/servers/viawindow",
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 200);
+    let (status, page) = sign_in_page(&addr, "/");
+    assert_eq!(status, 200, "{page}");
+    assert!(
+        !page.contains("viawindow"),
+        "a server the window removed is still on the sign-in page: {page}"
+    );
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sign_in_page(addr: &str, path: &str) -> (u16, String) {
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .ok();
+    let head = format!("GET {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    (status, text)
+}

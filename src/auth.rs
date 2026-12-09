@@ -130,7 +130,7 @@ impl LoginFlow {
                 register(&self.http, endpoint, redirect).await?
             }
         };
-        store.pending(name, &client_id, redirect)?;
+        store.pending(name, &resource, &client_id, redirect)?;
 
         let verifier = random_b64(32);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -185,26 +185,27 @@ impl LoginFlow {
         };
         let store = Store::open(store_path)?;
         if let Some(error) = error {
-            store.failed(&pending.name, error)?;
+            store.failed(&pending.name, &pending.resource, error)?;
             anyhow::bail!("the authorization server refused the login: {error}");
         }
         let token = match exchange(&self.http, &pending, code).await {
             Ok(token) => token,
             Err(e) => {
-                store.failed(&pending.name, &e.to_string())?;
+                store.failed(&pending.name, &pending.resource, &e.to_string())?;
                 return Err(e);
             }
         };
         let tools = match list_tools(&self.http, &pending.resource, &token.access_token).await {
             Ok(tools) => tools,
             Err(e) => {
-                store.failed(&pending.name, &e.to_string())?;
+                store.failed(&pending.name, &pending.resource, &e.to_string())?;
                 return Err(e);
             }
         };
         store.signed_in(
             &config::config_path(),
             &pending.name,
+            &pending.resource,
             &token.access_token,
             token.refresh_token.as_deref(),
             token.scope.as_deref(),

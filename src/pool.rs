@@ -528,9 +528,11 @@ impl Pool {
             Ok(fresh) => {
                 let store = Store::open(&self.store_path)?;
                 let tools = store.status(name)?.and_then(|s| s.tools).unwrap_or(0);
+                let url = store.status(name)?.map(|s| s.url).unwrap_or_default();
                 store.signed_in(
                     &self.config_path,
                     name,
+                    &url,
                     &fresh.access_token,
                     Some(&fresh.refresh_token),
                     fresh
@@ -546,7 +548,13 @@ impl Pool {
             }
             Err(e) => {
                 if let Ok(store) = Store::open(&self.store_path) {
-                    let _ = store.failed(name, &e.to_string());
+                    let url = store
+                        .status(name)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.url)
+                        .unwrap_or_default();
+                    let _ = store.failed(name, &url, &e.to_string());
                 }
                 Err(e)
             }

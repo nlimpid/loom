@@ -38,6 +38,7 @@ use crate::config::{self};
 use crate::pool::ExposedTool;
 use crate::pool::Pool;
 use crate::pool::{self};
+use crate::store::Store;
 
 #[derive(Debug, Deserialize)]
 struct CallBody {
@@ -183,7 +184,10 @@ pub async fn window(pool: &Pool, method: &str, path: &str, body: &[u8]) -> (u16,
 }
 
 async fn status(pool: &Pool) -> (u16, Value) {
-    let cfg = read_or_default(pool);
+    let cfg = match read(pool) {
+        Ok(cfg) => cfg,
+        Err(e) => return (500, json!({"error": e.to_string()})),
+    };
     let abouts = pool.server_abouts().await;
     (
         200,
@@ -199,7 +203,10 @@ async fn status(pool: &Pool) -> (u16, Value) {
 }
 
 fn servers(pool: &Pool) -> (u16, Value) {
-    let cfg = read_or_default(pool);
+    let cfg = match read(pool) {
+        Ok(cfg) => cfg,
+        Err(e) => return (500, json!({"error": e.to_string()})),
+    };
     let listed: Vec<Value> = cfg.servers.iter().map(public_server).collect();
     (200, json!({"servers": listed}))
 }
@@ -215,7 +222,13 @@ async fn add_server(pool: &Pool, body: &[u8]) -> (u16, Value) {
     if let Err(e) = server.validate() {
         return (400, json!({"error": e.to_string()}));
     }
-    let mut cfg = read_or_default(pool);
+    // A file that will not parse is not an empty config. Writing over it
+    // would drop every server it held, tokens included, and say nothing.
+    let mut cfg = match read(pool) {
+        Ok(cfg) => cfg,
+        Err(e) => return (500, json!({"error": e.to_string()})),
+    };
+    record_added(pool, &server);
     if let Some(existing) = cfg.servers.iter_mut().find(|s| s.name == server.name) {
         *existing = server;
     } else {
@@ -224,16 +237,35 @@ async fn add_server(pool: &Pool, body: &[u8]) -> (u16, Value) {
     write_and_apply(pool, &cfg).await
 }
 
+/// The login page reads its rows from the database, so a server the window
+/// added has to have one. A stdio server has nothing to sign in to.
+fn record_added(pool: &Pool, server: &ServerConfig) {
+    let Some(url) = server.url.as_deref() else {
+        return;
+    };
+    if let Ok(store) = Store::open(&pool.config_path().with_file_name("loom.db")) {
+        let _ = store.added(&server.name, url);
+    }
+}
+
 async fn remove_server(pool: &Pool, name: &str) -> (u16, Value) {
     let name = match decode_name(name) {
         Some(n) => n,
         None => return (400, json!({"error": "bad server name"})),
     };
-    let mut cfg = read_or_default(pool);
+    let mut cfg = match read(pool) {
+        Ok(cfg) => cfg,
+        Err(e) => return (500, json!({"error": e.to_string()})),
+    };
     let before = cfg.servers.len();
     cfg.servers.retain(|s| s.name != name);
     if cfg.servers.len() == before {
         return (404, json!({"error": format!("no server {name}")}));
+    }
+    // The login page must not keep showing a server the window removed,
+    // or the refresh token its row still holds.
+    if let Ok(store) = Store::open(&pool.config_path().with_file_name("loom.db")) {
+        let _ = store.remove(&name);
     }
     write_and_apply(pool, &cfg).await
 }
@@ -252,7 +284,10 @@ async fn set_enabled(pool: &Pool, name: &str, body: &[u8]) -> (u16, Value) {
         Ok(b) => b,
         Err(e) => return (400, json!({"error": format!("invalid body: {e}")})),
     };
-    let mut cfg = read_or_default(pool);
+    let mut cfg = match read(pool) {
+        Ok(cfg) => cfg,
+        Err(e) => return (500, json!({"error": e.to_string()})),
+    };
     let Some(server) = cfg.servers.iter_mut().find(|s| s.name == name) else {
         return (404, json!({"error": format!("no server {name}")}));
     };
@@ -274,8 +309,10 @@ async fn write_and_apply(pool: &Pool, cfg: &Config) -> (u16, Value) {
     servers(pool)
 }
 
-fn read_or_default(pool: &Pool) -> Config {
-    config::load(pool.config_path()).unwrap_or_default()
+/// The config as it is on disk. An error is a file that exists and will
+/// not parse or validate, which a caller must not replace.
+fn read(pool: &Pool) -> anyhow::Result<Config> {
+    config::load(pool.config_path())
 }
 
 fn mcp_url(cfg: &Config) -> String {

@@ -144,7 +144,10 @@ fn watch_config(pool: Arc<pool::Pool>, path: PathBuf) {
 }
 
 fn servers(cmd: ServerCmd) -> Result<()> {
-    let mut cfg = cli::read_config().unwrap_or_default();
+    // A file that will not parse is not an empty config. Treating it as
+    // one is how `loom server add` replaced a broken file, and the tokens
+    // in it, with the one server it was adding.
+    let mut cfg = cli::read_config()?;
     match cmd {
         ServerCmd::List => {
             if cfg.servers.is_empty() {
@@ -274,7 +277,13 @@ fn call(words: cli::CallWords) -> i32 {
             return 2;
         }
     };
-    let cfg = cli::read_config().unwrap_or_default();
+    // Read only, so a file that will not parse falls back to the defaults
+    // instead of failing the call. The warning is the difference: without
+    // it the call looks like one made against a config with no servers.
+    let cfg = cli::read_config().unwrap_or_else(|e| {
+        eprintln!("loom: {e}");
+        Default::default()
+    });
     let token = match std::fs::read_to_string(config::token_path()) {
         Ok(t) => t.trim().to_string(),
         Err(_) => {
@@ -483,7 +492,7 @@ fn status() -> Result<()> {
         .and_then(|s| s.statuses())
         .unwrap_or_default();
     println!("config  {}", config::config_path().display());
-    println!("listen  {}", cfg.listen_addr());
+    println!("listen  {}", cli::daemon_addr(&cfg));
     println!("mcp     {}", cli::mcp_url(&cfg));
     println!("sign in {}", sign_in_url(&cfg)?);
     println!("servers {}", cfg.servers.len());
@@ -538,13 +547,10 @@ fn sign_in_url(cfg: &config::Config) -> Result<String> {
     }
 }
 
+/// The address `loom call` connects to: the one the running daemon bound,
+/// which `--addr` and `--lan` move off the port in `loom.json`.
 fn listen_of(cfg: &config::Config) -> String {
-    let host = if cfg.host == "0.0.0.0" {
-        "127.0.0.1"
-    } else {
-        &cfg.host
-    };
-    format!("{host}:{}", cfg.port)
+    cli::daemon_addr(cfg)
 }
 
 #[cfg(test)]

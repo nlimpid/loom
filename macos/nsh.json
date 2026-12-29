@@ -3,6 +3,7 @@
   "id": "dev.nsh.loom",
   "version": "0.2.0",
   "build": 1,
+  "icon": "assets/icon.png",
   "updater": {
     "github": "nlimpid/loom"
   },
@@ -15,12 +16,12 @@
   "window": {
     "title": "loom",
     "defaultSize": {
-      "width": 920,
-      "height": 640
+      "width": 980,
+      "height": 660
     },
     "minSize": {
-      "width": 720,
-      "height": 480
+      "width": 760,
+      "height": 520
     }
   }
 }

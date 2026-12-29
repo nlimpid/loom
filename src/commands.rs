@@ -17,6 +17,33 @@ use crate::pool::ExposedTool;
 use crate::protocol::Tool;
 use crate::schema_diff;
 
+/// How `loom call` formats a tool's result on stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    Text,
+    Json,
+    Raw,
+}
+
+impl OutputMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "text" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            "raw" => Some(Self::Raw),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Raw => "raw",
+        }
+    }
+}
+
 /// What the words asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Bound {
@@ -60,6 +87,8 @@ pub struct FlagError {
     pub suggest: Option<String>,
     /// The flag was in the schema before its last change.
     pub removed: bool,
+    /// All missing required `--flag` names when `kind == FlagErrorKind::Missing`.
+    pub missing_required: Vec<String>,
 }
 
 impl std::fmt::Display for FlagError {
@@ -183,6 +212,7 @@ pub fn bind(
                 flag: None,
                 suggest: None,
                 removed: false,
+                missing_required: Vec::new(),
             });
         };
         let (name, inline) = match body.split_once('=') {
@@ -198,6 +228,7 @@ pub fn bind(
                     flag: Some(name.to_string()),
                     suggest: None,
                     removed: false,
+                    missing_required: Vec::new(),
                 })
             }
             Match::None => {
@@ -218,10 +249,10 @@ pub fn bind(
                     "help" => return Ok(Bound::Help(help_text(tool, previous))),
                     "output" => {
                         let value = take(name, inline, argv, &mut i)?;
-                        if value != "text" && value != "json" {
+                        if OutputMode::parse(&value).is_none() {
                             return Err(bad_value(
                                 name,
-                                format!("--output is text or json, not {value}"),
+                                format!("--output is text, json, or raw, not {value}"),
                             ));
                         }
                         output = Some(value);
@@ -318,25 +349,130 @@ pub fn bind(
         args.insert(prop.to_string(), value);
     }
     for name in required(&schema) {
-        if args.contains_key(&name) {
-            continue;
+        if !args.contains_key(&name) {
+            if let Some(default) = props.get(&name).and_then(|p| p.get("default")) {
+                args.insert(name, default.clone());
+            }
         }
-        if let Some(default) = props.get(&name).and_then(|p| p.get("default")) {
-            args.insert(name, default.clone());
-            continue;
-        }
+    }
+    let arguments = Value::Object(args);
+    let missing = missing_required_flags(tool, &arguments);
+    if !missing.is_empty() {
+        let first_raw = required(&schema).into_iter().find(|name| {
+            !arguments.as_object().is_some_and(|m| m.contains_key(name))
+                && props.get(name).and_then(|p| p.get("default")).is_none()
+        });
+        let message = if missing.len() == 1 {
+            let first = first_raw.as_deref().unwrap_or("");
+            format!("{} needs --{first}", display_name(tool))
+        } else {
+            format!("{} needs {}", display_name(tool), missing.join(", "))
+        };
         return Err(FlagError {
             kind: FlagErrorKind::Missing,
-            message: format!("{} needs --{name}", display_name(tool)),
-            flag: Some(name),
+            message,
+            flag: first_raw,
             suggest: None,
             removed: false,
+            missing_required: missing,
         });
     }
-    Ok(Bound::Call {
-        arguments: Value::Object(args),
-        output,
-    })
+    Ok(Bound::Call { arguments, output })
+}
+
+/// Canonical `--flag` names for every required property in `tool`'s live schema.
+pub fn required_flags(tool: &ExposedTool) -> Vec<String> {
+    let schema = input_schema(tool);
+    let props = properties(&schema);
+    let mut out = Vec::new();
+    for name in required(&schema) {
+        let flag = format_flag(&name, &props);
+        if !out.contains(&flag) {
+            out.push(flag);
+        }
+    }
+    out
+}
+
+/// Required `--flag` names from `tool`'s live schema that are absent from `args`
+/// and have no schema `default`.
+pub fn missing_required_flags(tool: &ExposedTool, args: &Value) -> Vec<String> {
+    let schema = input_schema(tool);
+    let props = properties(&schema);
+    let provided = args.as_object();
+    let mut out = Vec::new();
+    for name in required(&schema) {
+        let has_arg = provided.is_some_and(|m| m.contains_key(&name));
+        let has_default = props.get(&name).and_then(|p| p.get("default")).is_some();
+        if !has_arg && !has_default {
+            let flag = format_flag(&name, &props);
+            if !out.contains(&flag) {
+                out.push(flag);
+            }
+        }
+    }
+    out
+}
+
+/// Minimal per-parameter descriptors (`{ name, flag, type, required, enum?,
+/// default?, description? }`) derived directly from `tool`'s live `inputSchema`,
+/// for self-healing error payloads and compact tool summaries.
+pub fn compact_schema(tool: &ExposedTool) -> Vec<Value> {
+    let schema = input_schema(tool);
+    let props = properties(&schema);
+    let req = required(&schema);
+    props
+        .iter()
+        .map(|(name, spec)| {
+            let kind = match scalar_type(spec) {
+                Some("array") => match scalar_type(spec.get("items").unwrap_or(&Value::Null)) {
+                    Some(item_kind) => format!("array<{item_kind}>"),
+                    None => "array".to_string(),
+                },
+                Some(kind) => kind.to_string(),
+                None => "json".to_string(),
+            };
+            let mut obj = Map::new();
+            obj.insert("name".into(), Value::String(name.clone()));
+            obj.insert("flag".into(), Value::String(format_flag(name, &props)));
+            obj.insert("type".into(), Value::String(kind));
+            obj.insert("required".into(), Value::Bool(req.contains(name)));
+            let choices = spec
+                .get("enum")
+                .filter(|v| v.is_array())
+                .or_else(|| {
+                    spec.get("items")
+                        .and_then(|i| i.get("enum"))
+                        .filter(|v| v.is_array())
+                })
+                .cloned();
+            if let Some(choices) = choices {
+                obj.insert("enum".into(), choices);
+            }
+            if let Some(default) = spec.get("default") {
+                obj.insert("default".into(), default.clone());
+            }
+            if let Some(desc) = spec
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("description".into(), Value::String(desc.to_string()));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+fn format_flag(name: &str, props: &BTreeMap<String, Value>) -> String {
+    let folded = kebab(name);
+    let collisions = props.keys().filter(|k| kebab(k) == folded).count();
+    if collisions > 1 {
+        format!("--{name}")
+    } else {
+        format!("--{folded}")
+    }
 }
 
 fn unknown_flag(tool: &ExposedTool, flag: &str, previous: Previous) -> FlagError {
@@ -347,6 +483,7 @@ fn unknown_flag(tool: &ExposedTool, flag: &str, previous: Previous) -> FlagError
         flag: Some(flag.to_string()),
         suggest: said.suggest,
         removed: said.removed,
+        missing_required: Vec::new(),
     }
 }
 
@@ -357,6 +494,7 @@ fn bad_value(flag: &str, message: String) -> FlagError {
         flag: Some(flag.to_string()),
         suggest: None,
         removed: false,
+        missing_required: Vec::new(),
     }
 }
 
@@ -556,6 +694,176 @@ pub fn help_text(tool: &ExposedTool, previous: Previous) -> String {
     lines.join("\n")
 }
 
+/// Format an MCP `tools/call` result for CLI stdout according to `mode`:
+/// - [`OutputMode::Text`]: every text item, one-line placeholder for non-text items, or pretty
+///   `structuredContent` when no text is present.
+/// - [`OutputMode::Json`]: the full raw MCP result object as pretty JSON.
+/// - [`OutputMode::Raw`]: unwrapped `structuredContent` JSON when present, otherwise pure joined
+///   text items without framing notes (for piping).
+pub fn format_call_result(result: &Value, mode: OutputMode) -> String {
+    match mode {
+        OutputMode::Json => serde_json::to_string_pretty(result).unwrap_or_default(),
+        OutputMode::Raw => {
+            if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+                return serde_json::to_string_pretty(structured).unwrap_or_default();
+            }
+            let texts: Vec<&str> = result
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect();
+            if !texts.is_empty() {
+                texts.join("\n")
+            } else {
+                serde_json::to_string_pretty(result).unwrap_or_default()
+            }
+        }
+        OutputMode::Text => {
+            let mut lines = Vec::new();
+            let mut any_text = false;
+            for item in result
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        any_text = true;
+                        lines.push(
+                            item.get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        );
+                    }
+                    kind => {
+                        let kind = kind.unwrap_or("unknown");
+                        let detail = item
+                            .get("mimeType")
+                            .or_else(|| item.get("uri"))
+                            .or_else(|| item.get("resource").and_then(|r| r.get("uri")))
+                            .and_then(Value::as_str)
+                            .map(|m| format!(" {m}"))
+                            .unwrap_or_default();
+                        lines.push(format!("[{kind}{detail}; --output json shows it]"));
+                    }
+                }
+            }
+            if !any_text {
+                if let Some(structured) = result.get("structuredContent") {
+                    lines.push(serde_json::to_string_pretty(structured).unwrap_or_default());
+                }
+            }
+            lines.join("\n")
+        }
+    }
+}
+
+/// Render a human-readable description from `GET /api/tools/:server/:tool`.
+pub fn format_describe(detail: &Value) -> String {
+    let tool = detail.get("tool").unwrap_or(&Value::Null);
+    let mut lines = Vec::new();
+    let router_name = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let title = tool.get("title").and_then(Value::as_str);
+    match title {
+        Some(t) if !t.is_empty() => lines.push(format!("{router_name} — {t}")),
+        _ => lines.push(router_name.to_string()),
+    }
+    if let Some(desc) = tool
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty())
+    {
+        lines.push(desc.to_string());
+    }
+    lines.push(String::new());
+    if let Some(cli_cmd) = tool.get("cliCommand").and_then(Value::as_str) {
+        lines.push(format!("cli         {cli_cmd}"));
+    }
+    if let Some(shim_cmd) = tool.get("shimCommand").and_then(Value::as_str) {
+        lines.push(format!("shim        {shim_cmd}"));
+    }
+    let enabled = tool.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    lines.push(format!(
+        "enabled     {}",
+        if enabled { "yes" } else { "no" }
+    ));
+    if let Some(alias) = tool.get("alias").and_then(Value::as_str) {
+        let backend = tool
+            .get("backendName")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        lines.push(format!("alias       {alias} (backend: {backend})"));
+    }
+
+    let mut ann_tags = Vec::new();
+    if let Some(ann) = detail
+        .get("effectiveAnnotations")
+        .and_then(Value::as_object)
+    {
+        if ann.get("readOnlyHint").and_then(Value::as_bool) == Some(true) {
+            ann_tags.push("read-only");
+        }
+        if ann.get("destructiveHint").and_then(Value::as_bool) == Some(true) {
+            ann_tags.push("destructive");
+        }
+        if ann.get("idempotentHint").and_then(Value::as_bool) == Some(true) {
+            ann_tags.push("idempotent");
+        }
+        if ann.get("openWorldHint").and_then(Value::as_bool) == Some(true) {
+            ann_tags.push("open-world");
+        }
+    }
+    if tool.get("requireConfirm").and_then(Value::as_bool) == Some(true) {
+        ann_tags.push("confirm-required");
+    }
+    if !ann_tags.is_empty() {
+        lines.push(format!("annotations {}", ann_tags.join(", ")));
+    }
+
+    if let Some(diff) = detail.get("previousDiff").and_then(Value::as_object) {
+        let mut parts = Vec::new();
+        for (label, key) in [
+            ("added", "added"),
+            ("removed", "removed"),
+            ("required+", "requiredAdded"),
+            ("required-", "requiredRemoved"),
+            ("retyped", "retyped"),
+        ] {
+            if let Some(arr) = diff.get(key).and_then(Value::as_array) {
+                let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                if !items.is_empty() {
+                    parts.push(format!("{label}: {}", items.join(", ")));
+                }
+            }
+        }
+        if !parts.is_empty() {
+            let at = detail
+                .get("changedAt")
+                .and_then(Value::as_u64)
+                .map(|ms| {
+                    let st = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+                    format!(" ({})", schema_diff::clock(st))
+                })
+                .unwrap_or_default();
+            lines.push(format!("last diff   {}{at}", parts.join("; ")));
+        }
+    }
+
+    if let Some(help) = detail.get("cliHelp").and_then(Value::as_str) {
+        lines.push(String::new());
+        lines.push(help.to_string());
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -568,6 +876,7 @@ mod tests {
             router_name: format!("github__{name}"),
             server: "github".into(),
             tool: name.into(),
+            origin_source: "github".into(),
             spec: Tool {
                 name: name.into(),
                 title: None,
@@ -820,5 +1129,78 @@ mod tests {
         let base = json!({"title": "from json", "limit": 1});
         let args = call(bind(&issue(), &words(&["--limit", "2"]), Some(&base), None).unwrap());
         assert_eq!(args, json!({"title": "from json", "limit": 2}));
+    }
+
+    #[test]
+    fn output_raw_is_accepted_and_formats_structured_or_plain_text() {
+        let bound = bind(
+            &issue(),
+            &words(&["--title", "t", "--output", "raw"]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bound,
+            Bound::Call {
+                arguments: json!({"title": "t"}),
+                output: Some("raw".into()),
+            }
+        );
+        let structured = json!({
+            "content": [{"type": "text", "text": "ignored"}],
+            "structuredContent": {"id": 7}
+        });
+        assert_eq!(
+            serde_json::from_str::<Value>(&format_call_result(&structured, OutputMode::Raw))
+                .unwrap(),
+            json!({"id": 7})
+        );
+        let plain = json!({"content": [{"type": "text", "text": "hello"}]});
+        assert_eq!(format_call_result(&plain, OutputMode::Raw), "hello");
+    }
+
+    #[test]
+    fn compact_schema_and_missing_required_flags_report_all_missing() {
+        let t = tool(
+            "create_issue",
+            json!({
+                "type": "object",
+                "properties": {
+                    "repoName": {"type": "string", "description": "Repository slug"},
+                    "title": {"type": "string"},
+                    "state": {"type": "string", "enum": ["open", "closed"], "default": "open"},
+                    "labels": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["repoName", "title", "state"]
+            }),
+        );
+        let compact = compact_schema(&t);
+        assert_eq!(compact.len(), 4);
+        let repo = compact.iter().find(|p| p["name"] == "repoName").unwrap();
+        assert_eq!(repo["flag"], "--repo-name");
+        assert_eq!(repo["type"], "string");
+        assert_eq!(repo["required"], true);
+        assert_eq!(repo["description"], "Repository slug");
+        let state = compact.iter().find(|p| p["name"] == "state").unwrap();
+        assert_eq!(state["enum"], json!(["open", "closed"]));
+        assert_eq!(state["default"], "open");
+        let labels = compact.iter().find(|p| p["name"] == "labels").unwrap();
+        assert_eq!(labels["type"], "array<string>");
+
+        // `state` has a default so only `--repo-name` and `--title` are missing.
+        assert_eq!(
+            missing_required_flags(&t, &json!({})),
+            vec!["--repo-name", "--title"]
+        );
+        assert_eq!(
+            missing_required_flags(&t, &json!({"repoName": "loom"})),
+            vec!["--title"]
+        );
+
+        let err = bind(&t, &[], None, None).unwrap_err();
+        assert_eq!(err.kind, FlagErrorKind::Missing);
+        assert_eq!(err.flag.as_deref(), Some("repoName"));
+        assert_eq!(err.missing_required, vec!["--repo-name", "--title"]);
     }
 }

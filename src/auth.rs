@@ -23,6 +23,7 @@ use sha2::Sha256;
 
 use crate::config::Config;
 use crate::config::{self};
+use crate::protocol;
 use crate::store::RefreshGrant;
 use crate::store::Store;
 
@@ -219,15 +220,125 @@ impl LoginFlow {
 }
 
 async fn discover(http: &reqwest::Client, resource: &str) -> Result<(ServerMetadata, Vec<String>)> {
-    let url = resource_metadata_url(resource)?;
-    let doc: ProtectedResource = get_json(http, &url).await?;
-    let issuer = doc
-        .authorization_servers
-        .first()
-        .cloned()
-        .context("the server names no authorization server")?;
-    let meta: ServerMetadata = get_json(http, &metadata_url(&issuer)).await?;
-    Ok((meta, doc.scopes_supported))
+    let urls = resource_metadata_urls(resource)?;
+    let mut pr_doc: Option<ProtectedResource> = None;
+    let mut challenge_scopes: Vec<String> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+
+    // 1. Path-aware RFC 9728 URL first (1-request fast path for Linear & tests).
+    if let Some(primary) = urls.first() {
+        match get_json::<ProtectedResource>(http, primary).await {
+            Ok(doc) => pr_doc = Some(doc),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    // 2. If the path-aware URL failed, probe the MCP endpoint for a 401 `WWW-Authenticate`
+    //    challenge carrying RFC 9728 `resource_metadata="..."`.
+    if pr_doc.is_none() {
+        if let Some(header) = probe_www_authenticate(http, resource).await {
+            challenge_scopes = parse_www_authenticate_scope(&header);
+            if let Some(advertised) = parse_resource_metadata_header(&header) {
+                match get_json::<ProtectedResource>(http, &advertised).await {
+                    Ok(doc) => pr_doc = Some(doc),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+    }
+
+    // 3. Fall back to root `{origin}/.well-known/oauth-protected-resource`.
+    if pr_doc.is_none() {
+        for fallback in urls.iter().skip(1) {
+            match get_json::<ProtectedResource>(http, fallback).await {
+                Ok(doc) => {
+                    pr_doc = Some(doc);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+
+    // 4. Resolve Authorization Server metadata (RFC 8414 + OIDC Discovery 1.0).
+    if let Some(doc) = pr_doc {
+        let issuer = doc
+            .authorization_servers
+            .first()
+            .cloned()
+            .context("the server names no authorization server")?;
+        let meta = fetch_authorization_server_metadata(http, &issuer).await?;
+        let scopes = if doc.scopes_supported.is_empty() {
+            challenge_scopes
+        } else {
+            doc.scopes_supported
+        };
+        return Ok((meta, scopes));
+    }
+
+    // 5. Legacy MCP (2025-03-26) fallback: authorization server metadata hosted directly at the
+    //    resource's origin without RFC 9728 protected-resource JSON.
+    let parsed = reqwest::Url::parse(resource).context("server url")?;
+    let origin = format!("{}://{}", parsed.scheme(), parsed.authority());
+    if let Ok(meta) = fetch_authorization_server_metadata(http, &origin).await {
+        return Ok((meta, challenge_scopes));
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("could not discover OAuth metadata")))
+}
+
+async fn probe_www_authenticate(http: &reqwest::Client, resource: &str) -> Option<String> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": protocol::PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")},
+        }
+    });
+    if let Ok(resp) = http
+        .post(resource)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", protocol::PROTOCOL_VERSION)
+        .json(&body)
+        .send()
+        .await
+    {
+        if let Some(val) = resp
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            return Some(val.to_string());
+        }
+    }
+    let resp = http
+        .get(resource)
+        .header("accept", "application/json, text/event-stream")
+        .send()
+        .await
+        .ok()?;
+    resp.headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+async fn fetch_authorization_server_metadata(
+    http: &reqwest::Client,
+    issuer: &str,
+) -> Result<ServerMetadata> {
+    let urls = authorization_server_metadata_urls(issuer);
+    let mut last_err: Option<anyhow::Error> = None;
+    for url in &urls {
+        match get_json::<ServerMetadata>(http, url).await {
+            Ok(meta) => return Ok(meta),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no authorization server metadata at {issuer}")))
 }
 
 async fn get_json<T: for<'de> Deserialize<'de>>(http: &reqwest::Client, url: &str) -> Result<T> {
@@ -294,12 +405,99 @@ async fn list_tools(
     resource: &str,
     access_token: &str,
 ) -> Result<Vec<String>> {
-    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
-    let resp = http
+    let mut protocol_version = protocol::PROTOCOL_VERSION.to_string();
+    let mut session_id: Option<String> = None;
+
+    // Stateful Streamable HTTP MCP servers require `initialize` + `Mcp-Session-Id`
+    // before accepting `tools/list`.
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": protocol::PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")},
+        }
+    });
+    let init_resp = http
         .post(resource)
         .header("authorization", format!("Bearer {access_token}"))
         .header("accept", "application/json, text/event-stream")
-        .json(&body)
+        .header("mcp-protocol-version", protocol::PROTOCOL_VERSION)
+        .json(&init_body)
+        .send()
+        .await
+        .with_context(|| format!("POST {resource} (initialize)"))?;
+    let init_status = init_resp.status();
+    if init_status == reqwest::StatusCode::UNAUTHORIZED
+        || init_status == reqwest::StatusCode::FORBIDDEN
+    {
+        let text = init_resp.text().await.unwrap_or_default();
+        anyhow::bail!("initialize {init_status}: {text}");
+    }
+    if init_status.is_success() {
+        if let Some(sid) = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            session_id = Some(sid.to_string());
+        }
+        if let Some(ver) = init_resp
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            protocol_version = ver.to_string();
+        }
+        if let Ok(init_text) = init_resp.text().await {
+            if let Ok(parsed) = parse_rpc_payload(&init_text) {
+                if let Some(ver) = parsed
+                    .pointer("/result/protocolVersion")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    protocol_version = ver.to_string();
+                }
+            }
+        }
+        // Best-effort `notifications/initialized` to complete stateful handshake.
+        let mut notify = http
+            .post(resource)
+            .header("authorization", format!("Bearer {access_token}"))
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", &protocol_version)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+            }));
+        if let Some(sid) = &session_id {
+            notify = notify.header("mcp-session-id", sid);
+        }
+        let _ = notify.send().await;
+    }
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {},
+    });
+    let mut req = http
+        .post(resource)
+        .header("authorization", format!("Bearer {access_token}"))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", &protocol_version)
+        .json(&body);
+    if let Some(sid) = &session_id {
+        req = req.header("mcp-session-id", sid);
+    }
+    let resp = req
         .send()
         .await
         .with_context(|| format!("POST {resource}"))?;
@@ -309,12 +507,14 @@ async fn list_tools(
         anyhow::bail!("tools/list {status}: {text}");
     }
     let text = resp.text().await?;
-    let json: serde_json::Value =
-        if let Some(data) = text.lines().find_map(|l| l.strip_prefix("data:")) {
-            serde_json::from_str(data.trim())?
-        } else {
-            serde_json::from_str(&text)?
-        };
+    let json = parse_rpc_payload(&text)?;
+    if let Some(err) = json.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown JSON-RPC error");
+        anyhow::bail!("tools/list RPC error: {msg}");
+    }
     let tools = json["result"]["tools"]
         .as_array()
         .context("tools/list did not return a tools array")?
@@ -324,20 +524,140 @@ async fn list_tools(
     Ok(tools)
 }
 
-/// The path-aware metadata URL, which is where Linear and the spec's own
-/// examples serve it: the well-known path, then the resource path.
-fn resource_metadata_url(resource: &str) -> Result<String> {
+/// Extract RFC 9728 `resource_metadata` URL from a `WWW-Authenticate` header.
+pub(crate) fn parse_resource_metadata_header(header: &str) -> Option<String> {
+    parse_www_auth_param(header, "resource_metadata")
+}
+
+/// Extract optional space-separated `scope` values from a `WWW-Authenticate` header.
+pub(crate) fn parse_www_authenticate_scope(header: &str) -> Vec<String> {
+    parse_www_auth_param(header, "scope")
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn parse_www_auth_param(header: &str, key: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let needle = format!("{key}=");
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let abs = offset + pos;
+        let boundary_ok = abs == 0
+            || header.as_bytes()[abs - 1].is_ascii_whitespace()
+            || header.as_bytes()[abs - 1] == b',';
+        let after = abs + needle.len();
+        if boundary_ok && after < header.len() {
+            let rest = &header[after..];
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut escaped = false;
+                for ch in quoted.chars() {
+                    if escaped {
+                        out.push(ch);
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        return (!out.is_empty()).then_some(out);
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            } else {
+                let val: String = rest
+                    .chars()
+                    .take_while(|c| !c.is_ascii_whitespace() && *c != ',')
+                    .collect();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
+/// RFC 9728 Protected Resource Metadata candidate URLs: path-aware URL first,
+/// followed by the origin root fallback when the resource has a non-empty path.
+pub(crate) fn resource_metadata_urls(resource: &str) -> Result<Vec<String>> {
     let url = reqwest::Url::parse(resource).context("server url")?;
     let path = url.path().trim_end_matches('/');
     let root = format!("{}://{}", url.scheme(), url.authority());
-    Ok(format!("{root}/.well-known/oauth-protected-resource{path}"))
+    let mut out = vec![format!("{root}/.well-known/oauth-protected-resource{path}")];
+    if !path.is_empty() {
+        out.push(format!("{root}/.well-known/oauth-protected-resource"));
+    }
+    Ok(out)
 }
 
-fn metadata_url(issuer: &str) -> String {
-    format!(
-        "{}/.well-known/oauth-authorization-server",
-        issuer.trim_end_matches('/')
-    )
+/// RFC 8414 & OpenID Connect Discovery 1.0 candidate metadata URLs for `issuer`.
+pub(crate) fn authorization_server_metadata_urls(issuer: &str) -> Vec<String> {
+    let Ok(url) = reqwest::Url::parse(issuer) else {
+        let trimmed = issuer.trim_end_matches('/');
+        return vec![
+            format!("{trimmed}/.well-known/oauth-authorization-server"),
+            format!("{trimmed}/.well-known/openid-configuration"),
+        ];
+    };
+    let origin = format!("{}://{}", url.scheme(), url.authority());
+    let path = url.path().trim_end_matches('/');
+    if path.is_empty() {
+        vec![
+            format!("{origin}/.well-known/oauth-authorization-server"),
+            format!("{origin}/.well-known/openid-configuration"),
+        ]
+    } else {
+        vec![
+            format!("{origin}/.well-known/oauth-authorization-server{path}"),
+            format!("{origin}/.well-known/openid-configuration{path}"),
+            format!("{origin}{path}/.well-known/openid-configuration"),
+            format!("{origin}{path}/.well-known/oauth-authorization-server"),
+        ]
+    }
+}
+
+/// Parse a Streamable HTTP JSON-RPC response that may arrive as plain JSON or
+/// as Server-Sent Events (`data: ...` frames).
+pub(crate) fn parse_rpc_payload(text: &str) -> Result<serde_json::Value> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Ok(serde_json::from_str(trimmed)?);
+    }
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    let mut data_lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !data_lines.is_empty() {
+                let joined = data_lines.join("\n");
+                data_lines.clear();
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(joined.trim()) {
+                    events.push(val);
+                }
+            }
+            continue;
+        }
+        if let Some(data) = line.strip_prefix("data:") {
+            data_lines.push(data.trim_start());
+        }
+    }
+    if !data_lines.is_empty() {
+        let joined = data_lines.join("\n");
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(joined.trim()) {
+            events.push(val);
+        }
+    }
+    if let Some(resp) = events
+        .iter()
+        .find(|v| v.get("result").is_some() || v.get("error").is_some())
+    {
+        return Ok(resp.clone());
+    }
+    if let Some(first) = events.into_iter().next() {
+        return Ok(first);
+    }
+    Ok(serde_json::from_str(trimmed)?)
 }
 
 /// How close to `expires_at` a call should refresh first. Refreshing only
@@ -440,6 +760,73 @@ mod tests {
         assert!(due(Some(1_000), 1_000));
         assert!(!due(Some(1_061), 1_000));
         assert!(!due(None, 1_000));
+    }
+
+    #[test]
+    fn parses_www_authenticate_resource_metadata_and_scopes() {
+        let hdr = r#"Bearer realm="mcp", resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource/v1", scope="mcp:read mcp:write""#;
+        assert_eq!(
+            parse_resource_metadata_header(hdr).as_deref(),
+            Some("https://auth.example.com/.well-known/oauth-protected-resource/v1")
+        );
+        assert_eq!(
+            parse_www_authenticate_scope(hdr),
+            vec!["mcp:read", "mcp:write"]
+        );
+
+        let unquoted = "Bearer RESOURCE_METADATA=https://example.test/meta";
+        assert_eq!(
+            parse_resource_metadata_header(unquoted).as_deref(),
+            Some("https://example.test/meta")
+        );
+        assert_eq!(parse_resource_metadata_header("Bearer realm=\"x\""), None);
+    }
+
+    #[test]
+    fn builds_rfc9728_and_oidc_fallback_metadata_urls() {
+        assert_eq!(
+            resource_metadata_urls("https://deployhub.example.com/api/v1/openapi/mcp").unwrap(),
+            vec![
+                "https://deployhub.example.com/.well-known/oauth-protected-resource/api/v1/openapi/mcp",
+                "https://deployhub.example.com/.well-known/oauth-protected-resource",
+            ]
+        );
+        assert_eq!(
+            resource_metadata_urls("https://example.com").unwrap(),
+            vec!["https://example.com/.well-known/oauth-protected-resource"]
+        );
+
+        assert_eq!(
+            authorization_server_metadata_urls("https://idp.example.com"),
+            vec![
+                "https://idp.example.com/.well-known/oauth-authorization-server",
+                "https://idp.example.com/.well-known/openid-configuration",
+            ]
+        );
+        assert_eq!(
+            authorization_server_metadata_urls("https://idp.example.com/realms/corp/"),
+            vec![
+                "https://idp.example.com/.well-known/oauth-authorization-server/realms/corp",
+                "https://idp.example.com/.well-known/openid-configuration/realms/corp",
+                "https://idp.example.com/realms/corp/.well-known/openid-configuration",
+                "https://idp.example.com/realms/corp/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_plain_json_and_multi_event_sse_rpc_payloads() {
+        let plain = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"a"}]}}"#;
+        assert_eq!(
+            parse_rpc_payload(plain).unwrap()["result"]["tools"][0]["name"],
+            "a"
+        );
+
+        let sse = ": keepalive\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\ndata: \"result\":{\"tools\":[{\"name\":\"from-sse\"}]}}\n\n";
+        assert_eq!(
+            parse_rpc_payload(sse).unwrap()["result"]["tools"][0]["name"],
+            "from-sse"
+        );
     }
 
     #[tokio::test]

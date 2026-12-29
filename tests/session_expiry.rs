@@ -76,6 +76,7 @@ fn a_session_that_goes_quiet_is_dropped() {
             "--home",
             &dir.display().to_string(),
             "serve",
+            "--allow-standalone",
             "--addr",
             &format!("127.0.0.1:{port}"),
         ])

@@ -33,6 +33,7 @@ fn the_cli_uses_the_address_the_daemon_bound() {
             "--home",
             &dir.display().to_string(),
             "serve",
+            "--allow-standalone",
             "--addr",
             &format!("127.0.0.1:{port}"),
         ])
@@ -102,6 +103,7 @@ fn an_unspecified_host_is_recorded_as_loopback() {
             "--home",
             &dir.display().to_string(),
             "serve",
+            "--allow-standalone",
             "--addr",
             &format!("0.0.0.0:{port}"),
         ])

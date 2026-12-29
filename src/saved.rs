@@ -27,8 +27,8 @@ use crate::protocol::Tool;
 struct File {
     server: String,
     /// Which backend produced the list: a hash of transport, command,
-    /// args, cwd and url. Env and headers are left out, because a token
-    /// refresh rewrites them without changing the server.
+    /// args, manifestArgs, callArgs, cwd and url. Env and headers are left
+    /// out, because a token refresh rewrites them without changing the server.
     backend: String,
     tools: Vec<Tool>,
     /// The list before the last change, so it survives a restart.
@@ -125,6 +125,8 @@ fn backend_of(cfg: &ServerConfig) -> String {
         "transport": cfg.resolved_transport(),
         "command": cfg.command,
         "args": cfg.args,
+        "manifestArgs": cfg.manifest_args,
+        "callArgs": cfg.call_args,
         "cwd": cfg.cwd,
         "url": cfg.url,
     });
@@ -132,4 +134,58 @@ fn backend_of(cfg: &ServerConfig) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Transport;
+
+    #[test]
+    fn changing_manifest_or_call_args_invalidates_saved_schema() {
+        let dir = std::env::temp_dir().join(format!("loom-saved-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = ServerConfig {
+            name: "ops".into(),
+            enabled: true,
+            transport: Transport::Cli,
+            command: Some("ops-cli".into()),
+            args: Vec::new(),
+            manifest_args: vec!["--manifest-v1".into()],
+            call_args: vec!["call".into()],
+            env: Default::default(),
+            cwd: None,
+            url: None,
+            headers: Default::default(),
+            about: None,
+            merge_into: None,
+            merge_override: false,
+        };
+        let saved = Saved {
+            tools: ListedTools::from_tools(vec![Tool {
+                name: "ping".into(),
+                title: None,
+                description: None,
+                input_schema: None,
+                output_schema: None,
+                annotations: None,
+                meta: None,
+            }]),
+            previous: None,
+            changed_at: None,
+        };
+        save(&dir, &cfg, &saved).unwrap();
+        assert!(load(&dir, &cfg).is_some());
+
+        cfg.manifest_args = vec!["--manifest-v2".into()];
+        assert!(load(&dir, &cfg).is_none());
+
+        cfg.manifest_args = vec!["--manifest-v1".into()];
+        assert!(load(&dir, &cfg).is_some());
+
+        cfg.call_args = vec!["exec".into()];
+        assert!(load(&dir, &cfg).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

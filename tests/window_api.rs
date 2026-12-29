@@ -25,6 +25,7 @@ fn serve(dir: &std::path::Path) -> (String, String, std::process::Child) {
             "--home",
             &dir.display().to_string(),
             "serve",
+            "--allow-standalone",
             "--addr",
             &format!("127.0.0.1:{port}"),
         ])

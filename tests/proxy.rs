@@ -177,6 +177,7 @@ fn the_http_proxy_passes_the_schema_and_routes_a_stale_name() {
             "--home",
             &home.display().to_string(),
             "serve",
+            "--allow-standalone",
             "--addr",
             &format!("127.0.0.1:{port}"),
         ])

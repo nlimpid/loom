@@ -1,8 +1,8 @@
-//! JSON-RPC 2.0 and the slice of MCP this daemon speaks.
+//! JSON-RPC 2.0 and the MCP protocol surface this daemon speaks.
 //!
-//! Tools only. Resources and prompts are left to the backend; loom answers
-//! `resources/list` and `prompts/list` empty so a client that asks anyway
-//! does not treat the server as broken.
+//! Supports dual-era Streamable HTTP negotiation (`2026-07-28`, `2025-11-25`,
+//! `2025-06-18`, `2025-03-26`, `2024-11-05`), tools, resources, prompts,
+//! completions, and proxy-synthesized async tasks.
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -10,8 +10,39 @@ use serde_json::json;
 use serde_json::Value;
 
 pub const JSONRPC: &str = "2.0";
-pub const PROTOCOL_VERSION: &str = "2025-06-18";
-pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
+pub const SUPPORTED_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+/// Negotiate the protocol version to speak with a client. Echoes any
+/// supported version requested, otherwise defaults to [`PROTOCOL_VERSION`].
+pub fn negotiate_version(requested: Option<&str>) -> &'static str {
+    if let Some(req) = requested {
+        for &v in SUPPORTED_VERSIONS {
+            if v == req {
+                return v;
+            }
+        }
+    }
+    PROTOCOL_VERSION
+}
+
+/// Whether `version` supports `outputSchema` and `structuredContent`
+/// (introduced in `2025-06-18`).
+pub fn supports_structured_output(version: &str) -> bool {
+    version >= "2025-06-18"
+}
+
+/// Whether `version` uses the `2026-07-28` stateless core semantics
+/// (`server/discover`, cacheable catalog metadata, header routing).
+pub fn is_stateless_era(version: &str) -> bool {
+    version >= "2026-07-28"
+}
 
 /// A JSON-RPC message as it arrives: a request (has `id`), a notification
 /// (method, no id), or a response (no method).
@@ -190,6 +221,25 @@ pub fn tool_result_text(text: &str, is_error: bool) -> Value {
     })
 }
 
+/// Capabilities object shared by `initialize` and `2026-07-28` `server/discover`.
+pub fn server_capabilities() -> Value {
+    json!({
+        "tools": {"listChanged": true},
+        "resources": {},
+        "prompts": {},
+        "completions": {},
+        "tasks": {
+            "list": {},
+            "cancel": {},
+            "requests": {
+                "tools": {
+                    "call": {}
+                }
+            }
+        }
+    })
+}
+
 /// Initialize result. `listChanged` is always advertised: a backend can
 /// change its schema after the client has listed, and loom forwards that.
 pub fn initialize_result(
@@ -198,18 +248,27 @@ pub fn initialize_result(
     instructions: &str,
     client_version: &str,
 ) -> Value {
-    let negotiated = if SUPPORTED_VERSIONS.contains(&client_version) {
-        client_version
-    } else {
-        PROTOCOL_VERSION
-    };
+    let negotiated = negotiate_version(Some(client_version));
     json!({
         "protocolVersion": negotiated,
-        "capabilities": {
-            "tools": {"listChanged": true},
-            "resources": {},
-            "prompts": {}
-        },
+        "capabilities": server_capabilities(),
+        "serverInfo": {"name": name, "version": version},
+        "instructions": instructions
+    })
+}
+
+/// `2026-07-28` stateless `server/discover` result.
+pub fn discover_result(
+    name: &str,
+    version: &str,
+    instructions: &str,
+    requested_version: Option<&str>,
+) -> Value {
+    let negotiated = negotiate_version(requested_version.or(Some("2026-07-28")));
+    json!({
+        "protocolVersion": negotiated,
+        "supportedVersions": SUPPORTED_VERSIONS,
+        "capabilities": server_capabilities(),
         "serverInfo": {"name": name, "version": version},
         "instructions": instructions
     })
@@ -257,5 +316,18 @@ mod tests {
         let v = serde_json::to_value(&n).unwrap();
         assert!(v.get("id").is_none());
         assert_eq!(v["method"], "notifications/tools/list_changed");
+    }
+
+    #[test]
+    fn version_negotiation_and_structured_output_gates() {
+        assert_eq!(negotiate_version(Some("2026-07-28")), "2026-07-28");
+        assert_eq!(negotiate_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_version(Some("2099-01-01")), PROTOCOL_VERSION);
+        assert!(supports_structured_output("2025-06-18"));
+        assert!(supports_structured_output("2026-07-28"));
+        assert!(!supports_structured_output("2025-03-26"));
+        assert!(!supports_structured_output("2024-11-05"));
+        assert!(is_stateless_era("2026-07-28"));
+        assert!(!is_stateless_era("2025-11-25"));
     }
 }

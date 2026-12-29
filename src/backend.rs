@@ -42,8 +42,11 @@ use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
+use crate::cli_provider::ProviderManifest;
+use crate::cli_provider::{self};
 use crate::config::ServerConfig;
 use crate::config::Transport;
+use crate::enhance::CancelledError;
 use crate::protocol::Message;
 use crate::protocol::RpcError;
 use crate::protocol::Tool;
@@ -73,12 +76,22 @@ pub enum SchemaEvent {
 pub struct ListedTools {
     pub tools: Vec<Tool>,
     pub fingerprint: String,
+    /// Optional upstream `icons` metadata keyed by backend tool name.
+    pub icons: HashMap<String, Value>,
 }
 
 impl ListedTools {
     pub fn from_tools(tools: Vec<Tool>) -> Self {
+        Self::from_tools_with_icons(tools, HashMap::new())
+    }
+
+    pub fn from_tools_with_icons(tools: Vec<Tool>, icons: HashMap<String, Value>) -> Self {
         let fingerprint = fingerprint_of(&tools);
-        Self { tools, fingerprint }
+        Self {
+            tools,
+            fingerprint,
+            icons,
+        }
     }
 }
 
@@ -129,12 +142,23 @@ impl ConnInner {
     }
 }
 
+struct CliState {
+    cfg: ServerConfig,
+    manifest: Mutex<Option<ProviderManifest>>,
+    closed: AtomicBool,
+}
+
+enum ConnTransport {
+    Rpc(Arc<ConnInner>),
+    Cli(Arc<CliState>),
+}
+
 /// A live session with one backend. `generation` tells a connection apart
 /// from the one that replaced it: the reader tasks tag their events with
 /// it, and the pool ignores an event from a connection it no longer holds.
 pub struct Connection {
     server: String,
-    inner: Arc<ConnInner>,
+    transport: ConnTransport,
     generation: u64,
 }
 
@@ -148,6 +172,7 @@ impl Connection {
             Transport::Stdio => dial_stdio(cfg, changed, generation).await,
             Transport::Http => dial_http(cfg, changed, generation).await,
             Transport::Sse => dial_sse(cfg, changed, generation).await,
+            Transport::Cli => dial_cli(cfg, generation),
         }
     }
 
@@ -157,7 +182,10 @@ impl Connection {
 
     /// The process behind this connection has exited.
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::SeqCst)
+        match &self.transport {
+            ConnTransport::Rpc(inner) => inner.closed.load(Ordering::SeqCst),
+            ConnTransport::Cli(cli) => cli.closed.load(Ordering::SeqCst),
+        }
     }
 
     pub async fn request(
@@ -166,26 +194,70 @@ impl Connection {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value> {
+        self.request_cancellable(method, params, timeout, None)
+            .await
+    }
+
+    pub async fn request_cancellable(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        cancel_rx: Option<oneshot::Receiver<()>>,
+    ) -> Result<Value> {
+        let ConnTransport::Rpc(inner) = &self.transport else {
+            anyhow::bail!(
+                "{}: cli provider does not accept JSON-RPC {method}",
+                self.server
+            );
+        };
         let id = next_id();
         let msg = Message::request(id.clone(), method, params);
         let raw = serde_json::to_vec(&msg)?;
         let (tx, rx) = oneshot::channel();
         let key = id_key(&id);
         {
-            let mut pending = self.inner.pending.lock().await;
+            let mut pending = inner.pending.lock().await;
             pending.insert(key.clone(), Pending::Wait(tx));
             if self.is_closed() {
                 pending.remove(&key);
                 return Err(anyhow!("{}: process exited", self.server));
             }
         }
-        self.inner
+        inner
             .send
             .send(raw)
             .await
             .map_err(|_| anyhow!("{}: connection closed", self.server))?;
-        let reply = match tokio::time::timeout(timeout, rx).await {
-            Ok(reply) => reply.map_err(|_| {
+
+        let waited = if let Some(cancel) = cancel_rx {
+            tokio::select! {
+                res = tokio::time::timeout(timeout, rx) => Some(res),
+                _ = cancel => None,
+            }
+        } else {
+            Some(tokio::time::timeout(timeout, rx).await)
+        };
+
+        let reply = match waited {
+            None => {
+                inner.pending.lock().await.remove(&key);
+                if let Some(http) = &inner.http {
+                    http.cancel(&key).await;
+                }
+                let _ = self
+                    .notify(
+                        "notifications/cancelled",
+                        Some(json!({"requestId": id, "reason": "cancelled by client"})),
+                    )
+                    .await;
+                return Err(CancelledError {
+                    server: self.server.clone(),
+                    operation: method.to_string(),
+                }
+                .into());
+            }
+            Some(Ok(reply)) => reply.map_err(|_| {
                 anyhow!(
                     "{}: connection closed while waiting for {method}",
                     self.server
@@ -194,12 +266,12 @@ impl Connection {
             // The deadline passed and nobody answered. Drop the pending
             // entry so the worker that still holds the POST does not
             // deliver the reply to a caller that already gave up.
-            Err(_) => {
-                self.inner.pending.lock().await.remove(&key);
+            Some(Err(_)) => {
+                inner.pending.lock().await.remove(&key);
                 // Still queued: take it out, so the POST never starts. Already
                 // on the wire: nothing can unsend it, and the reply finds no
                 // one waiting.
-                if let Some(http) = &self.inner.http {
+                if let Some(http) = &inner.http {
                     http.cancel(&key).await;
                 }
                 return Err(anyhow!(
@@ -234,9 +306,12 @@ impl Connection {
     }
 
     pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
+        let ConnTransport::Rpc(inner) = &self.transport else {
+            return Ok(());
+        };
         let msg = Message::notification(method, params);
         let raw = serde_json::to_vec(&msg)?;
-        self.inner
+        inner
             .send
             .send(raw)
             .await
@@ -244,6 +319,12 @@ impl Connection {
     }
 
     pub async fn initialize(&self, timeout: Duration) -> Result<Value> {
+        let ConnTransport::Rpc(inner) = &self.transport else {
+            return Ok(json!({
+                "protocolVersion": cli_provider::PROTOCOL_V1,
+                "serverInfo": {"name": self.server, "version": "1"}
+            }));
+        };
         let result = self
             .request(
                 "initialize",
@@ -259,19 +340,27 @@ impl Connection {
         let _ = self
             .notify("notifications/initialized", Some(json!({})))
             .await;
-        self.inner.ready.notify_one();
+        inner.ready.notify_one();
         Ok(result)
     }
 
     /// Every page of `tools/list`.
     pub async fn list_tools(&self, timeout: Duration) -> Result<ListedTools> {
+        if let ConnTransport::Cli(cli) = &self.transport {
+            let manifest = cli_provider::discover(&cli.cfg, timeout).await?;
+            let listed = manifest.tools.clone();
+            *cli.manifest.lock().await = Some(manifest);
+            return Ok(listed);
+        }
         let mut all = Vec::new();
+        let mut icons = HashMap::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_TOOL_PAGES {
             let params = cursor.as_ref().map(|c| json!({"cursor": c}));
             let result = self.request("tools/list", params, timeout).await?;
-            let page = parse_tool_page(&self.server, &result)?;
+            let (page, page_icons) = parse_tool_page(&self.server, &result)?;
             all.extend(page.tools);
+            icons.extend(page_icons);
             match page.next_cursor {
                 Some(next) if Some(&next) != cursor.as_ref() && !next.is_empty() => {
                     cursor = Some(next)
@@ -279,7 +368,7 @@ impl Connection {
                 _ => break,
             }
         }
-        Ok(ListedTools::from_tools(all))
+        Ok(ListedTools::from_tools_with_icons(all, icons))
     }
 
     pub async fn call_tool(
@@ -288,42 +377,214 @@ impl Connection {
         arguments: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        self.request(
+        self.call_tool_cancellable(name, arguments, timeout, None)
+            .await
+    }
+
+    pub async fn call_tool_cancellable(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancel_rx: Option<oneshot::Receiver<()>>,
+    ) -> Result<Value> {
+        self.call_tool_with_context(&self.server, name, arguments, timeout, cancel_rx)
+            .await
+    }
+
+    /// Invoke one tool while passing the exposed logical server name as
+    /// context (used by `loom-provider/v1` CLI providers, especially when
+    /// merged into a target logical server via `mergeInto`).
+    pub async fn call_tool_with_context(
+        &self,
+        exposed_server: &str,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancel_rx: Option<oneshot::Receiver<()>>,
+    ) -> Result<Value> {
+        if let ConnTransport::Cli(cli) = &self.transport {
+            return cli_provider::call_tool(
+                &cli.cfg,
+                exposed_server,
+                name,
+                arguments,
+                timeout,
+                cancel_rx,
+            )
+            .await;
+        }
+        self.request_cancellable(
             "tools/call",
             Some(json!({"name": name, "arguments": arguments})),
             timeout,
+            cancel_rx,
         )
         .await
+    }
+
+    async fn cli_manifest(&self, cli: &CliState, timeout: Duration) -> Result<ProviderManifest> {
+        if let Some(existing) = cli.manifest.lock().await.clone() {
+            return Ok(existing);
+        }
+        let manifest = cli_provider::discover(&cli.cfg, timeout).await?;
+        *cli.manifest.lock().await = Some(manifest.clone());
+        Ok(manifest)
+    }
+
+    /// Every page of `resources/list`. A server that does not implement
+    /// resources (`-32601`) yields an empty list instead of failing the hub.
+    pub async fn list_resources(&self, timeout: Duration) -> Result<Vec<Value>> {
+        if let ConnTransport::Cli(cli) = &self.transport {
+            return Ok(self.cli_manifest(cli, timeout).await?.resources);
+        }
+        self.list_paginated("resources/list", "resources", timeout)
+            .await
+    }
+
+    /// Every page of `resources/templates/list`.
+    pub async fn list_resource_templates(&self, timeout: Duration) -> Result<Vec<Value>> {
+        if let ConnTransport::Cli(cli) = &self.transport {
+            return Ok(self.cli_manifest(cli, timeout).await?.resource_templates);
+        }
+        self.list_paginated("resources/templates/list", "resourceTemplates", timeout)
+            .await
+    }
+
+    pub async fn read_resource(&self, uri: &str, timeout: Duration) -> Result<Value> {
+        if matches!(&self.transport, ConnTransport::Cli(_)) {
+            anyhow::bail!(
+                "{}: cli provider does not support resources/read",
+                self.server
+            );
+        }
+        self.request("resources/read", Some(json!({"uri": uri})), timeout)
+            .await
+    }
+
+    /// Every page of `prompts/list`.
+    pub async fn list_prompts(&self, timeout: Duration) -> Result<Vec<Value>> {
+        if let ConnTransport::Cli(cli) = &self.transport {
+            return Ok(self.cli_manifest(cli, timeout).await?.prompts);
+        }
+        self.list_paginated("prompts/list", "prompts", timeout)
+            .await
+    }
+
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        if matches!(&self.transport, ConnTransport::Cli(_)) {
+            anyhow::bail!("{}: cli provider does not support prompts/get", self.server);
+        }
+        let mut params = json!({"name": name});
+        if let Some(args) = arguments {
+            params["arguments"] = args;
+        }
+        self.request("prompts/get", Some(params), timeout).await
+    }
+
+    pub async fn complete(&self, params: Value, timeout: Duration) -> Result<Value> {
+        if matches!(&self.transport, ConnTransport::Cli(_)) {
+            anyhow::bail!(
+                "{}: cli provider does not support completion/complete",
+                self.server
+            );
+        }
+        self.request("completion/complete", Some(params), timeout)
+            .await
+    }
+
+    async fn list_paginated(
+        &self,
+        method: &str,
+        field: &str,
+        timeout: Duration,
+    ) -> Result<Vec<Value>> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_TOOL_PAGES {
+            let params = cursor.as_ref().map(|c| json!({"cursor": c}));
+            let result = match self.request(method, params, timeout).await {
+                Ok(r) => r,
+                Err(e) if is_method_not_found(&e) => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            if let Some(items) = result.get(field).and_then(Value::as_array) {
+                all.extend(items.iter().cloned());
+            }
+            match result.get("nextCursor").and_then(Value::as_str) {
+                Some(next) if Some(next) != cursor.as_deref() && !next.is_empty() => {
+                    cursor = Some(next.to_string());
+                }
+                _ => break,
+            }
+        }
+        Ok(all)
     }
 
     /// Forget the session id the server handed out. The next request on
     /// this connection starts a new one. Used when the server answered 404.
     pub async fn forget_session(&self) {
-        if let Some(http) = &self.inner.http {
-            http.forget_session().await;
+        if let ConnTransport::Rpc(inner) = &self.transport {
+            if let Some(http) = &inner.http {
+                http.forget_session().await;
+            }
         }
     }
 
     pub async fn shutdown(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
-        self.inner.stop.send_replace(true);
-        if let Some(mut child) = self.inner.child.lock().await.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        match &self.transport {
+            ConnTransport::Rpc(inner) => {
+                inner.closed.store(true, Ordering::SeqCst);
+                inner.stop.send_replace(true);
+                if let Some(mut child) = inner.child.lock().await.take() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+            }
+            ConnTransport::Cli(cli) => {
+                cli.closed.store(true, Ordering::SeqCst);
+            }
         }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.inner.stop.send_replace(true);
+        if let ConnTransport::Rpc(inner) = &self.transport {
+            inner.stop.send_replace(true);
+        }
     }
+}
+
+fn dial_cli(cfg: &ServerConfig, generation: u64) -> Result<Connection> {
+    if cfg.command.as_deref().unwrap_or("").is_empty() {
+        anyhow::bail!("cli provider {} has no command", cfg.name);
+    }
+    Ok(Connection {
+        server: cfg.name.clone(),
+        transport: ConnTransport::Cli(Arc::new(CliState {
+            cfg: cfg.clone(),
+            manifest: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        })),
+        generation,
+    })
+}
+
+fn is_method_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<RpcError>()
+        .is_some_and(|rpc| rpc.code == -32601)
 }
 
 /// One page of `tools/list`. A tool with no name is skipped and reported;
 /// a page that is not a list at all is a failure, so the caller keeps the
 /// list it already had instead of storing an empty one.
-fn parse_tool_page(server: &str, result: &Value) -> Result<ToolList> {
+fn parse_tool_page(server: &str, result: &Value) -> Result<(ToolList, HashMap<String, Value>)> {
     let tools = result
         .get("tools")
         .context(format!("{server}: tools/list returned no tools array"))?;
@@ -334,10 +595,16 @@ fn parse_tool_page(server: &str, result: &Value) -> Result<ToolList> {
         tools: Vec::new(),
         next_cursor: None,
     };
+    let mut icons = HashMap::new();
     let mut skipped = 0usize;
     for entry in entries {
         match serde_json::from_value::<Tool>(entry.clone()) {
-            Ok(tool) if !tool.name.is_empty() => page.tools.push(tool),
+            Ok(tool) if !tool.name.is_empty() => {
+                if let Some(ic) = entry.get("icons").filter(|v| v.is_array()) {
+                    icons.insert(tool.name.clone(), ic.clone());
+                }
+                page.tools.push(tool);
+            }
             _ => {
                 skipped += 1;
                 tracing::warn!(server = %server, "skipping a tool with no name: {entry}");
@@ -353,7 +620,7 @@ fn parse_tool_page(server: &str, result: &Value) -> Result<ToolList> {
         .get("nextCursor")
         .and_then(|c| c.as_str())
         .map(str::to_string);
-    Ok(page)
+    Ok((page, icons))
 }
 
 fn id_key(id: &Value) -> String {
@@ -390,7 +657,7 @@ async fn dial_stdio(
     let inner = ConnInner::new(tx, Some(child));
     let conn = Connection {
         server: cfg.name.clone(),
-        inner: inner.clone(),
+        transport: ConnTransport::Rpc(inner.clone()),
         generation,
     };
 
@@ -606,13 +873,16 @@ async fn dial_http(
         changed.clone(),
         generation,
     );
+    let ConnTransport::Rpc(inner) = &conn.transport else {
+        unreachable!("post_worker always constructs Rpc transport");
+    };
     tokio::spawn(standing_get(
         cfg.name.clone(),
         client,
         url,
         cfg.headers.clone(),
         session,
-        conn.inner.clone(),
+        inner.clone(),
         changed,
         generation,
     ));
@@ -677,7 +947,7 @@ fn post_worker(
 
     Connection {
         server: cfg.name.clone(),
-        inner,
+        transport: ConnTransport::Rpc(inner),
         generation,
     }
 }
@@ -817,6 +1087,7 @@ async fn http_post(
         .timeout(POST_DEADLINE)
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", protocol::PROTOCOL_VERSION)
         .body(body.to_vec());
     // Read before the request leaves. A 404 that clears the session while
     // this POST is in flight must not have its id written back by the
@@ -1127,7 +1398,9 @@ async fn standing_get(
     }
     let mut wait = Duration::from_secs(1);
     loop {
-        let mut req = client.get(&url);
+        let mut req = client
+            .get(&url)
+            .header("mcp-protocol-version", protocol::PROTOCOL_VERSION);
         if let Some(sid) = session.get().await {
             req = req.header("mcp-session-id", sid);
         }
@@ -1193,7 +1466,10 @@ async fn dial_sse(
         generation,
     );
     let name = cfg.name.clone();
-    let inner = conn.inner.clone();
+    let ConnTransport::Rpc(inner) = &conn.transport else {
+        unreachable!("post_worker always constructs Rpc transport");
+    };
+    let inner = inner.clone();
     tokio::spawn(async move {
         let mut stop = inner.stop.subscribe();
         let server_ended = pump(&name, &mut events, &inner, &changed, generation, &mut stop).await;

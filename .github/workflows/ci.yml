@@ -6,8 +6,19 @@ on:
     tags: ["v*"]
   pull_request:
 
+# Least-privilege default; only the final `release` job elevates permissions.
+permissions:
+  contents: read
+
+# Serialize runs on main so automatic releases tag and publish strictly in
+# push order with no same-day version collisions. Stale branch/PR runs cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build:
+    name: Build & tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,17 +50,184 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-  # The window. A tag builds the app and publishes the release the
-  # installer and the app's own updater both read.
-  macos:
-    name: macOS app
-    runs-on: macos-latest
-    permissions:
-      contents: write
+  infra:
+    name: Infrastructure checks
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate shell scripts
+        run: |
+          set -euo pipefail
+          test -x install.sh
+          sh -n install.sh
+          test -x .agents/setup
+          test -x .agents/resume
+          bash -n .agents/setup .agents/resume
+      - name: Validate configs, workflows, and toolchain pin
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, tomllib
+          from pathlib import Path
+
+          for rel in [
+              "macos/nsh.json",
+              "macos/nsh.lock",
+              "macos/theme.json",
+              "macos/tsconfig.json",
+          ]:
+              json.loads(Path(rel).read_text())
+
+          nsh = json.loads(Path("macos/nsh.json").read_text())
+          assert nsh.get("id") and nsh.get("version") and nsh.get("updater", {}).get("github"), (
+              "macos/nsh.json missing required id/version/updater.github fields"
+          )
+
+          tomllib.loads(Path(".gitleaks.toml").read_text())
+
+          toolchain = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
+          rust_version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["rust-version"]
+          assert toolchain == rust_version or toolchain.startswith(f"{rust_version}."), (
+              f"rust-toolchain.toml ({toolchain}) does not match Cargo.toml rust-version ({rust_version})"
+          )
+
+          for wf in sorted(Path(".github/workflows").glob("*.yml")):
+              subprocess.run(
+                  ["ruby", "-ryaml", "-e", "YAML.load_file(ARGV[0])", str(wf)],
+                  check=True,
+              )
+          print(f"Infra checks OK (toolchain {toolchain}, rust-version {rust_version})")
+          PY
+
+  security:
+    name: Security checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Audit Rust dependencies
+        run: |
+          set -euo pipefail
+          cargo audit --file Cargo.lock
+          cargo audit --file macos/ext/loom-native/Cargo.lock
+      - name: Scan for secrets
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin" gitleaks
+          "$HOME/.local/bin/gitleaks" dir . --config .gitleaks.toml --redact --verbose
+
+  # The window. Runs only after `build`, `infra`, and `security` are all green.
+  # On pushes to `main` (or manual `v*` tags), stamps a UTC time-based SemVer
+  # version (`YYYY.MMDD.N`) and prepares the signed update archive, `latest.json`,
+  # and audit trail for the `release` job.
+  macos:
+    name: macOS app
+    needs: [build, infra, security]
+    runs-on: macos-latest
+    outputs:
+      should_release: ${{ steps.release.outputs.should_release }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Resolve release version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          should_release=false
+          version=""
+          tag=""
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            git fetch --tags --force origin
+            existing=$(git tag --points-at HEAD 'v*' --sort=-v:refname | head -n 1 || true)
+            if [ -n "${existing}" ] && gh release view "${existing}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "Commit ${GITHUB_SHA} is already released as ${existing}; skipping release."
+            elif [ -n "${existing}" ]; then
+              should_release=true
+              tag="${existing}"
+              version="${existing#v}"
+            else
+              version=$(python3 - <<'PY'
+          import datetime, re, subprocess
+
+          now = datetime.datetime.now(datetime.timezone.utc)
+          year = now.year
+          minor = now.month * 100 + now.day
+          prefix = f"v{year}.{minor}."
+          tags = subprocess.check_output(["git", "tag", "-l", f"{prefix}*"], text=True).splitlines()
+          pat = re.compile(rf"^v{year}\.{minor}\.([0-9]+)$")
+          patches = [int(m.group(1)) for t in tags if (m := pat.match(t.strip()))]
+          patch = max(patches) + 1 if patches else 0
+          print(f"{year}.{minor}.{patch}")
+          PY
+          )
+              tag="v${version}"
+              should_release=true
+            fi
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "Release ${tag} already exists; skipping publish."
+            else
+              should_release=true
+            fi
+          fi
+
+          if [ "${should_release}" = "true" ]; then
+            python3 - "${version}" "${GITHUB_RUN_NUMBER}" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          version, build = sys.argv[1], int(sys.argv[2])
+
+          cargo_toml = Path("Cargo.toml")
+          updated, n = re.subn(
+              r'(?m)^(\[package\]\n(?:(?!^\[)[\s\S])*?^version\s*=\s*")[^"]+(")',
+              rf'\g<1>{version}\g<2>',
+              cargo_toml.read_text(),
+              count=1,
+          )
+          assert n == 1, "failed to stamp version in Cargo.toml"
+          cargo_toml.write_text(updated)
+
+          cargo_lock = Path("Cargo.lock")
+          updated, n = re.subn(
+              r'(?m)^(\[\[package\]\]\nname = "loom"\nversion = ")[^"]+(")',
+              rf'\g<1>{version}\g<2>',
+              cargo_lock.read_text(),
+              count=1,
+          )
+          assert n == 1, "failed to stamp version in Cargo.lock"
+          cargo_lock.write_text(updated)
+
+          nsh_json = Path("macos/nsh.json")
+          data = json.loads(nsh_json.read_text())
+          data["version"] = version
+          data["build"] = build
+          nsh_json.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+            echo "Prepared release ${tag} (version ${version}, build ${GITHUB_RUN_NUMBER})"
+          fi
+
+          echo "should_release=${should_release}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
       - name: Build the daemon the app starts
         run: cargo build --locked --release && mkdir -p macos/bin && cp target/release/loom macos/bin/loom
       - name: Install nsh
@@ -62,7 +240,7 @@ jobs:
         run: RUSTUP_TOOLCHAIN=stable "$HOME/.nsh/bin/nsh" check .
       - name: Package
         working-directory: macos
-        run: RUSTUP_TOOLCHAIN=stable "$HOME/.nsh/bin/nsh" package --target macos
+        run: RUSTUP_TOOLCHAIN=stable "$HOME/.nsh/bin/nsh" package --target macos --sign -
       - name: Upload the app
         uses: actions/upload-artifact@v4
         with:
@@ -71,22 +249,160 @@ jobs:
             macos/.nsh/out/loom.app
             macos/.nsh/out/loom-*.tar.gz
           if-no-files-found: error
+      - name: Generate release notes and audit trail
+        if: steps.release.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re, subprocess
+          from pathlib import Path
+
+          out_dir = Path("macos/.nsh/out")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_number = os.environ["GITHUB_RUN_NUMBER"]
+          tag = os.environ["TAG"]
+
+          prev_tag = subprocess.run(
+              ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
+              capture_output=True,
+              text=True,
+          ).stdout.strip()
+
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          changes_changed = bool(
+              prev_tag
+              and subprocess.check_output(
+                  ["git", "diff", "--name-only", rev_range, "--", "CHANGES.md"],
+                  text=True,
+              ).strip()
+          )
+
+          if changes_changed:
+              user_notes = Path("CHANGES.md").read_text().strip()
+          elif prev_tag:
+              user_notes = subprocess.check_output(
+                  ["git", "log", "--no-merges", "--pretty=format:- %s (%h)", rev_range],
+                  text=True,
+              ).strip()
+              if not user_notes:
+                  user_notes = subprocess.check_output(
+                      ["git", "log", "--pretty=format:- %s (%h)", rev_range],
+                      text=True,
+                  ).strip()
+          else:
+              user_notes = subprocess.check_output(
+                  ["git", "log", "-1", "--pretty=format:- %s (%h)"],
+                  text=True,
+              ).strip()
+
+          (out_dir / "RELEASE_NOTES.md").write_text(user_notes + "\n")
+
+          log_args = ["git", "log", "--pretty=format:%B%n---COMMIT---"]
+          log_args.append(rev_range if prev_tag else "-1")
+          raw_bodies = subprocess.check_output(log_args, text=True)
+          trailer_re = re.compile(r"^(Amp-Thread-ID|Thread|Session)\s*:\s*(\S.+?)\s*$", re.I | re.M)
+          seen = set()
+          threads = []
+          for key, val in trailer_re.findall(raw_bodies):
+              entry = f"{key}: {val}"
+              if entry not in seen:
+                  seen.add(entry)
+                  threads.append(entry)
+
+          archives = sorted(out_dir.glob("loom-*.tar.gz"))
+          assert len(archives) == 1, f"expected 1 archive, found {archives}"
+          archive = archives[0]
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+          trail = [
+              "## Audit & Deployment Trail",
+              "",
+              f"- **Commit:** [`{sha[:12]}`](https://github.com/{repo}/commit/{sha})",
+          ]
+          if prev_tag:
+              trail.append(
+                  f"- **Compare:** [`{prev_tag}...{tag}`](https://github.com/{repo}/compare/{prev_tag}...{tag})"
+              )
+          trail.append(f"- **CI Run:** [#{run_number}](https://github.com/{repo}/actions/runs/{run_id})")
+          trail.append(f"- **Archive:** `{archive.name}` (`sha256:{digest}`)")
+          if threads:
+              trail.append("- **Threads:**")
+              for entry in threads:
+                  trail.append(f"  - {entry}")
+
+          gh_notes = user_notes + "\n\n" + "\n".join(trail) + "\n"
+          (out_dir / "GITHUB_RELEASE_NOTES.md").write_text(gh_notes)
+          print(gh_notes)
+          PY
       - name: Write the update manifest
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.release.outputs.should_release == 'true'
         working-directory: macos
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
         run: |
           "$HOME/.nsh/bin/nsh" update-manifest .nsh/out/loom-*.tar.gz \
-            --notes ../CHANGES.md \
-            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}" \
+            --notes .nsh/out/RELEASE_NOTES.md \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${TAG}" \
             -o .nsh/out
+      - name: Upload release bundle
+        if: steps.release.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: loom-release
+          retention-days: 7
+          path: |
+            macos/.nsh/out/loom-*.tar.gz
+            macos/.nsh/out/latest.json
+            macos/.nsh/out/GITHUB_RELEASE_NOTES.md
+          if-no-files-found: error
+
+  # Records the GitHub Deployment, attaches SLSA build provenance, and
+  # publishes the tag and release after every validation job is green.
+  release:
+    name: Release
+    needs: [build, infra, security, macos]
+    if: needs.macos.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    environment:
+      name: release
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.macos.outputs.tag }}
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: loom-release
+          path: dist
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/loom-*.tar.gz
+            dist/latest.json
       - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.macos.outputs.tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            macos/.nsh/out/loom-*.tar.gz \
-            macos/.nsh/out/latest.json \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file CHANGES.md
+          gh release create "${TAG}" \
+            dist/loom-*.tar.gz \
+            dist/latest.json \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "${TAG}" \
+            --notes-file dist/GITHUB_RELEASE_NOTES.md
+      - name: Record deployment summary
+        env:
+          TAG: ${{ needs.macos.outputs.tag }}
+        run: |
+          {
+            echo "## Released ${TAG}"
+            echo ""
+            cat dist/GITHUB_RELEASE_NOTES.md
+          } >> "${GITHUB_STEP_SUMMARY}"

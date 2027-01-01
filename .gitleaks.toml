@@ -1,0 +1,16 @@
+title = "loom gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic test fixtures in integration tests"
+condition = "AND"
+paths = ['''^tests/''']
+regexes = [
+  '''ghp_loomtestinvalid''',
+  '''lin_api_loomtestinvalid''',
+  '''static-lower-token''',
+  '''SUPER_SECRET_(HEADER|ENV)_[0-9]+''',
+  '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
+]

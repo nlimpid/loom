@@ -3,7 +3,7 @@ title = "loom gitleaks config"
 [extend]
 useDefault = true
 
-[[allowlists]]
+[allowlist]
 description = "Synthetic test fixtures in integration tests"
 condition = "AND"
 paths = ['''^tests/''']

@@ -1,5 +1,5 @@
-# The oldest Rust that builds Cargo.lock (the icu 2.4 crates under url need
-# 1.88). Keep this, `rust-version` in Cargo.toml, and CI on the same version.
+# The oldest Rust that builds Cargo.lock (rusqlite 0.44 / libsqlite3-sys 0.41
+# need 1.89). Keep this, `rust-version` in Cargo.toml, and CI on the same version.
 [toolchain]
-channel = "1.88.0"
+channel = "1.89.0"
 profile = "minimal"

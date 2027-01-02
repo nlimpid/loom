@@ -28,7 +28,7 @@ Four concrete enterprise drivers shaped the `0.2.0` architecture:
 2. **`loom.json` is the single configuration source of truth:** Both the CLI and the macOS window edit `<state_dir>/loom.json` atomically (`0600` permissions via `.json.tmp` rename). The daemon polls `loom.json` mtime every `400 ms` (and responds immediately to Control API writes / `POST /api/reload`). All new fields use `#[serde(default)]` for full backward compatibility.
 3. **One daemon, owned by `Loom.app`:** Direct terminal `loom serve` (without `--stdio`) is refused unless started by `Loom.app` (`LOOM_MANAGED_BY_APP=1`) or with hidden `--allow-standalone` (automated tests). CLI commands never spawn detached daemons behind the user's back.
 4. **Window speaks Control API only:** The `macos/` TSX app communicates exclusively with `/api/*` using `Authorization: Bearer <token>` over `fetch()`. It never speaks MCP and never invents commands the daemon has not generated.
-5. **Zero new Cargo dependencies:** All `0.2.0` features build cleanly with `--locked` using the pinned Rust `1.88.0` toolchain (`rust-toolchain.toml`) and existing crates (`tokio`, `reqwest`/rustls, `rusqlite`, `serde`/`serde_json`, `sha2`, `base64`, `getrandom`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`).
+5. **Zero new Cargo dependencies:** All `0.2.0` features build cleanly with `--locked` using the pinned Rust `1.89.0` toolchain (`rust-toolchain.toml`) and existing crates (`tokio`, `reqwest`/rustls, `rusqlite`, `serde`/`serde_json`, `sha2`, `base64`, `getrandom`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`).
 
 ### System Topology
 

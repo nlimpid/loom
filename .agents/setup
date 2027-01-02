@@ -19,7 +19,7 @@ step() {
 # on the orb image), so the toolchain comes from rustup. The proxies are
 # linked into /usr/local/bin, ahead of /usr/bin, so every shell's `cargo`
 # reads rust-toolchain.toml instead of finding apt's.
-min_minor=88
+min_minor=89
 toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
 
 if [[ ! -x "${HOME}/.cargo/bin/rustup" ]]; then

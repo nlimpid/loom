@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 description = "A local MCP proxy daemon. One Streamable HTTP server in front of many backends, with live tool-schema changes."
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 
 [[bin]]
@@ -25,10 +25,10 @@ anyhow = "1"
 # Every token-requiring server this daemon is pointed at (GitHub, Linear,
 # Sentry) is `https://`. rustls so the build does not need the system OpenSSL.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-# Held at 0.31, which was chosen for the old 1.80 pin; a newer rusqlite has
-# not been tried on 1.88. `bundled` compiles SQLite in, so the daemon does
-# not depend on the system library.
-rusqlite = { version = "0.31", features = ["bundled"] }
+# 0.44 pulls libsqlite3-sys 0.41 (fixing RUSTSEC-2026-0459) and requires
+# Rust 1.89. `bundled` compiles SQLite in, so the daemon does not depend
+# on the system library.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 sha2 = "0.10"
 base64 = "0.22"
 # The daemon token. Already in the tree through rustls; 0.2 builds on 1.80.

@@ -41,7 +41,7 @@ For full architectural rationale, invariants, Control API contracts, and real-wo
 
 ### Build from source (macOS)
 
-Rust `1.88.0` (`rust-toolchain.toml`) builds the daemon/CLI; stable Rust + [`nsh`](https://nsh.dev) builds the macOS app.
+Rust `1.89.0` (`rust-toolchain.toml`) builds the daemon/CLI; stable Rust + [`nsh`](https://nsh.dev) builds the macOS app.
 
 ```sh
 # 1. Build the release daemon/CLI
